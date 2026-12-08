@@ -90,6 +90,7 @@ scripts/
   build_outputs.py             ranking, first wave, Markdown report and Excel sheet
   common.py                    shared helpers (HTTP with cache, name matching)
 editor_profile.example.json    template for your own editor_profile.json (git-ignored)
+LICENSE                        MIT
 ```
 
 ## Limitations
@@ -97,3 +98,7 @@ editor_profile.example.json    template for your own editor_profile.json (git-ig
 - Publication data comes from OpenAlex and Crossref. Missing or merged author profiles happen, especially for common names; the report flags the cases it detects.
 - Finding no conflict in public coauthorship data doesn't prove there is none. Invitees should still declare conflicts.
 - Phones are often not public, and some institutional pages block automated access. Those fields are left empty and never filled with a guess.
+
+## License
+
+[MIT](LICENSE)
