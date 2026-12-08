@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Merge research batches (one JSON list per research agent) into <work>/candidates.json.
 
-usage: python3 -I merge_candidates.py <work_dir> [batch.json ...]     (default: <work>/research/*.json)
+usage: python3 -I merge_candidates.py <work_dir> [batch.json ...] [--all]
+       default: the research/*.json files not merged before, or changed since (merge_log.json records what was merged)
 
+- Files merged before and unchanged are skipped, so hand corrections made in candidates.json (Step 7) are not
+  overwritten by re-merging old batches. A changed batch file is merged again and its values win for its people:
+  the script lists them, so check their hand-fixed fields. --all re-merges every file (rarely wanted).
 - Existing candidates keep their ids; new people get the next C## id.
 - The same person is recognised by OpenAlex id or ORCID, or by a compatible name at the same institution. Two records
   with compatible names at different institutions are kept apart and reported. They may be namesakes or a person who
@@ -10,7 +14,10 @@ usage: python3 -I merge_candidates.py <work_dir> [batch.json ...]     (default: 
 - For a person found twice, non-empty newer values win, lists are merged, and `excluded` is never cleared.
 """
 
+import argparse
+import hashlib
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,16 +51,36 @@ def merge_into(old, new):
             old[k] = v
 
 
+def digest(path):
+    return hashlib.sha1(Path(path).read_bytes()).hexdigest()
+
+
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    work = Path(sys.argv[1])
-    files = [Path(x) for x in sys.argv[2:]] or sorted((work / "research").glob("*.json"))
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("work_dir")
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--all", action="store_true", help="re-merge files that were merged before (overwrites hand fixes)")
+    args = ap.parse_args()
+    work = Path(args.work_dir)
+    log = load_json(work / "merge_log.json", {}) or {}
+    files = [Path(x) for x in args.files] or sorted((work / "research").glob("*.json"))
+    skipped, changed = [], []
+    if not args.all:
+        keep = []
+        for f in files:
+            old = log.get(f.name)
+            if old and old.get("sha1") == digest(f):
+                skipped.append(f.name)
+            else:
+                keep.append(f)
+                if old:
+                    changed.append(f.name)
+        files = keep
     cands = load_json(work / "candidates.json", []) or []
     nums = [int(c["id"][1:]) for c in cands if str(c.get("id", "")).startswith("C") and c["id"][1:].isdigit()]
     nxt = max(nums, default=0) + 1
     added = merged = 0
-    maybe = []
+    maybe, remerged = [], []
     for f in files:
         batch = load_json(f, [])
         if isinstance(batch, dict):
@@ -65,6 +92,8 @@ def main():
             if hit:
                 merge_into(hit, rec)
                 merged += 1
+                if f.name in changed or args.all:
+                    remerged.append(f"{hit.get('id')} {hit.get('full_name')}")
                 continue
             for c in cands:
                 if names_match(c.get("full_name", ""), rec["full_name"]):
@@ -75,7 +104,16 @@ def main():
             cands.append(rec)
             added += 1
     save_json(work / "candidates.json", cands)
+    now = datetime.now().isoformat(timespec="seconds")
+    for f in files:
+        log[f.name] = {"sha1": digest(f), "merged_at": now}
+    save_json(work / "merge_log.json", log)
     print(f"files {len(files)}; added {added}, merged {merged}; total candidates {len(cands)}")
+    if skipped:
+        print(f"skipped (merged before, unchanged): {', '.join(skipped)}")
+    if remerged:
+        print("re-merged from changed or forced files; newer batch values replaced their fields, so re-check any hand "
+              "fixes: " + "; ".join(remerged))
     for m in maybe:
         print(f"  same name, different institution (check: namesake or moved?): {m[0]} {m[1]} @ {m[2]}  vs  new {m[3]} @ {m[4]}")
 

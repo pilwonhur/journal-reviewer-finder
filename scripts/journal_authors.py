@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Journals the editor named: find people who publish there on this topic, and check who on the long-list does.
 
-usage: python3 -I journal_authors.py <work_dir> refs  --mode required|preferred
+usage: python3 -I journal_authors.py <work_dir> target --mode required|preferred [--issn 1598-6446]
+       python3 -I journal_authors.py <work_dir> refs  --mode required|preferred
        python3 -I journal_authors.py <work_dir> find  [--since 2021] [--terms "a" "b" ...] [--query "..."] [--add]
-                                                       [--pages 1]
+                                                       [--pages 1] [--country KR,EUR]
        python3 -I journal_authors.py <work_dir> check [--since 2021]
 
+target adds the manuscript's own journal (manuscript_profile.json "journal", or manuscript_meta.json "journal_guess"
+       from the cover page) to journals[] with the given mode. Give --issn when you know it: a lookup by name costs 10
+       credits and can pick a similarly named journal.
 refs   sets journals[] to every journal the manuscript cites ("people who published in the journals in the reference
        list"); conference proceedings, books and preprint servers are left out. Cost: 1 credit per 50 references.
+find --country  keeps only works with an author at an institution in those countries (ISO codes or region keys such as
+       EUR, NAM) and only those authors: the regional-balance search when the journal pool comes from one country.
 
 reads   <work>/manuscript_profile.json   journals[] {name, short, issn, mode: required|preferred, source_id},
                                          key_refs, search_terms, authors, editor, settings.journal_years (default 5)
@@ -33,7 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (THIS_YEAR, Http, RateLimited, load_json, name_key, names_match, oa_short,  # noqa: E402
-                    same_institution, save_json)
+                    openalex_country_filter, same_institution, save_json)
 
 WORK_SELECT = "id,doi,display_name,publication_year,authorships,primary_location"
 
@@ -149,6 +155,32 @@ def from_refs(args, http, profile, work):
     print(http.summary())
 
 
+def add_target(args, http, profile, work):
+    meta = load_json(work / "manuscript_meta.json", {}) or {}
+    name = profile.get("journal") or meta.get("journal_guess")
+    if not name:
+        sys.exit("no target journal: set manuscript_profile.json \"journal\" first")
+    profile["journal"] = name
+    js = journals_of(profile)
+    hit = next((j for j in js if (j.get("name") or "").lower() == name.lower() or j.get("target")), None)
+    if not hit:
+        hit = {"name": name, "short": profile.get("journal_short") or (meta.get("cited_in_journal") or {}).get("journal")
+               or name, "target": True}
+        if args.issn:
+            hit["issn"] = args.issn
+        js.append(hit)
+    hit["mode"], hit["target"] = args.jmode, True
+    profile["journals"] = js
+    try:
+        resolve_journals(http, profile)
+    except RateLimited as ex:
+        sys.exit(f"STOPPED: {ex}")
+    save_json(work / "manuscript_profile.json", profile)
+    print(f"target journal {name} added as {args.jmode}: OpenAlex source {hit.get('source_id') or 'NOT FOUND'} "
+          f"({hit.get('oa_name') or '-'}; ISSN {hit.get('issn') or '-'})")
+    print(http.summary())
+
+
 def find(args, http, profile, work):
     js = resolve_journals(http, profile)
     save_json(work / "manuscript_profile.json", profile)
@@ -181,11 +213,16 @@ def find(args, http, profile, work):
     for p in prev.get("authors") or []:          # --add: merge with an earlier find (e.g. one query per core area)
         people[p["oa_id"]] = p
     short_of = {j["source_id"]: j["short"] for j in js}
+    countries = openalex_country_filter([x for x in (args.country or "").split(",") if x.strip()])
+    if args.country and not countries:
+        sys.exit(f"--country {args.country}: no known country code or region key")
+    cset = set(countries.split("|")) if countries else None
     try:
         for i in range(0, len(js), 50):
             group = js[i:i + 50]
             base = (f"primary_location.source.id:{'|'.join(j['source_id'] for j in group)},"
-                    f"publication_year:>{since - 1}")
+                    f"publication_year:>{since - 1}"
+                    + (f",authorships.institutions.country_code:{countries}" if countries else ""))
             ws = {}
             if key_ids:
                 for w in works(http, base + ",cites:" + "|".join(key_ids[:50]), pages=args.pages):
@@ -208,6 +245,9 @@ def find(args, http, profile, work):
                         continue
                     if aid in gone_ids or any(names_match(name or "", g) for g in gone_names):
                         continue
+                    a_cc = {x.get("country_code") for x in au.get("institutions") or [] if x.get("country_code")}
+                    if cset is not None and not (a_cc & cset):
+                        continue                  # coauthor from elsewhere on a work the country filter found
                     p = people.setdefault(aid, {"name": name, "oa_id": aid, "journals": {}, "works": [], "n_first": 0,
                                                 "n_last": 0, "cites_key": 0, "institutions": [], "latest_year": 0,
                                                 "in_references": aid in ref_ids, "in_network": aid in net_ids})
@@ -227,13 +267,16 @@ def find(args, http, profile, work):
                         insts = [i.get("display_name") for i in au.get("institutions") or [] if i.get("display_name")]
                         if insts:
                             p["institutions"] = insts
+                            p["countries"] = sorted(a_cc)
     except RateLimited as ex:
         print(f"STOPPED early: {ex}")
     summary = [f"{k}: {v}" for k, v in sorted(n_found.items(), key=lambda kv: -kv[1])]
     print(f"matching papers since {since} by journal: " + ("; ".join(summary) or "none"))
     ranked = sorted(people.values(), key=lambda p: (-(p["cites_key"] > 0), -len(p["works"]),
                                                      -(p["n_first"] + p["n_last"]), -p["latest_year"]))
-    queries = (prev.get("queries") or []) + [search]
+    queries = (prev.get("queries") or []) + [search + (f" [countries {countries}]" if countries else "")
+                                             if search else (f"[cites key refs; countries {countries}]" if countries
+                                                             else None)]
     save_json(work / "journal_authors.json", {"since": since, "queries": queries, "key_refs": profile.get("key_refs"),
                                               "journals": [{k: j.get(k) for k in ("name", "short", "mode", "source_id",
                                                                                   "oa_name", "issn")} for j in js],
@@ -243,7 +286,8 @@ def find(args, http, profile, work):
         tag = "ref" if p["in_references"] else ("net" if p["in_network"] else "")
         print(f"  {p['name'][:26]:26} {p['oa_id']:12} papers {len(p['works'])} (first {p['n_first']}, last "
               f"{p['n_last']}, cite key {p['cites_key']}) {','.join(f'{k}:{v}' for k, v in p['journals'].items()):14} "
-              f"{p['latest_year']} {tag:3} {(p['institutions'] or [''])[0][:34]}")
+              f"{p['latest_year']} {tag:3} {','.join(p.get('countries') or [])[:5]:3} "
+              f"{(p['institutions'] or [''])[0][:34]}")
     print(http.summary())
 
 
@@ -384,9 +428,11 @@ def check(args, http, profile, work):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("work_dir")
-    ap.add_argument("mode", choices=["refs", "find", "check"])
+    ap.add_argument("mode", choices=["target", "refs", "find", "check"])
     ap.add_argument("--mode", dest="jmode", choices=["required", "preferred"], default=None,
-                    help="refs: how strictly the reference-list journals apply (ask the editor)")
+                    help="target/refs: how strictly the journals apply (ask the editor)")
+    ap.add_argument("--issn", default=None, help="target: the journal's ISSN (saves a 10-credit name search)")
+    ap.add_argument("--country", default=None, help="find: ISO country codes or region keys, comma-separated")
     ap.add_argument("--since", type=int, default=None, help="first publication year counted (default: journal_years)")
     ap.add_argument("--terms", nargs="*", default=None, help="field terms for the search (default: profile search_terms)")
     ap.add_argument("--pages", type=int, default=1, help="pages of 200 works per query (find)")
@@ -398,6 +444,11 @@ def main():
     profile = load_json(work / "manuscript_profile.json")
     if not profile:
         sys.exit("need manuscript_profile.json")
+    if args.mode == "target":
+        if not args.jmode:
+            sys.exit("target needs --mode required|preferred (ask the editor)")
+        add_target(args, Http(work), profile, work)
+        return
     if args.mode == "refs":
         if not args.jmode:
             sys.exit("refs needs --mode required|preferred (ask the editor)")

@@ -17,16 +17,24 @@ COI-flagged > PhD students > partial fit (< fit-min) > no recent paper in a *req
 recommended. The first wave takes early-career candidates plus `anchors` mid/senior expert(s), covers every core
 expertise area (profile core_expertise = A, B, C; candidate `covers`) when the pool allows, and has at most one person
 per institution and one per cited-paper group.
+Regional balance (profile settings.region_balance, mode wave|list): at most `max_per_country` per country and
+`authors_country_cap` from the authors' country in the first wave, and at least one person from each `want` region when
+a recommended candidate there can join without breaking expertise coverage, COI or the diversity rules. In list mode the
+top-`target` list applies the same caps scaled by target / first wave (2 x 15/5 = 6). Country = the current
+institution's country as recorded (`country`), never inferred from names.
 """
 
 import argparse
+import math
 import re
 import sys
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import THIS_YEAR, load_json, names_match, same_institution  # noqa: E402
+from common import (THIS_YEAR, country_code, load_json, names_match, region_name, region_spec,  # noqa: E402
+                    same_institution)
 
 STAGE_PTS = {"early_faculty": 50, "early_researcher": 45, "mid": 25, "senior": 15, "unknown": 20, "phd_student": 30}
 STAGE_LABEL = {"early_faculty": "Young faculty", "early_researcher": "Postdoc / early researcher", "mid": "Mid-career",
@@ -35,7 +43,10 @@ REF_PTS = {"lead": 20, "coauthor": 14, "network": 8, "none": 0}
 REF_LABEL = {"lead": "Lead author of cited work", "coauthor": "Coauthor of cited work", "network": "Cites key refs",
              "none": "-"}
 EARLY = {"early_faculty", "early_researcher"}
-OK_CHECK = {"exact", "fuzzy", "brace_list"}
+OK_CHECK = {"exact", "fuzzy", "brace_list", "manual", "decoded"}
+# a full Professor title (not assistant/associate/adjunct/visiting/research...), in English, Chinese or Korean
+FULL_PROF_RE = re.compile(r"^(?!.*\b(?:assistant|associate|adjunct|visiting|research|emerit\w*|honorary|clinical|"
+                          r"affiliate|guest|courtesy)\b).*\bprofessor\b|(?<![副理座职])教授|(?<![부조임빙예구])교수", re.I)
 LETTERS = "ABCDEF"
 
 
@@ -57,11 +68,87 @@ def make_ctx(profile):
         js.append({"short": j.get("short") or j.get("name"), "name": j.get("oa_name") or j.get("name"),
                    "mode": "required" if j.get("mode") == "required" else "preferred"})
     yrs = int(settings.get("journal_years") or 5)
-    return {"areas": areas, "journals": js,
+    rb = settings.get("region_balance") or {}
+    rmode = str(rb.get("mode") or "none").lower()
+    want = []
+    for x in rb.get("want") or []:
+        spec = region_spec(x)
+        if spec:
+            want.append(spec)
+        else:
+            print(f"  ! region_balance.want: unknown country or region '{x}' (use ISO codes such as KR, or EUR, NAM, "
+                  "EAS, SEA, SAS, MDE, LAM, OCE, AFR, AME)", file=sys.stderr)
+    mx = int(rb.get("max_per_country") or 2)
+    region = {"mode": rmode if rmode in ("wave", "list") else "none", "max": mx,
+              "authors_cap": int(rb["authors_country_cap"]) if rb.get("authors_country_cap") is not None else mx,
+              "want": want,
+              "authors_cc": sorted({cc for a in profile.get("authors") or [] for cc in [country_code(a.get("country"))]
+                                    if cc})}
+    return {"areas": areas, "journals": js, "region": region, "prefs": profile.get("preferences") or {},
+            "yfp": str(settings.get("young_full_professor") or "mid").lower(), "young": 10,
             "required": [j["short"] for j in js if j["mode"] == "required"],
             "preferred": [j["short"] for j in js if j["mode"] == "preferred"],
             "require_all": str(settings.get("journal_require") or "any").lower() == "all",
             "journal_pts": num(settings.get("journal_points"), 10), "window": f"{THIS_YEAR - yrs}-{THIS_YEAR}"}
+
+
+def cc(c):
+    """ISO code of the candidate's current institution's country (from the recorded `country` field)."""
+    return country_code(c.get("country"))
+
+
+def cap_for(code, region, scale=1.0):
+    if region["mode"] == "none" or not code:
+        return 10 ** 6
+    m = region["max"]
+    if code in region["authors_cc"]:
+        m = min(m, region["authors_cap"])
+    return math.ceil(m * scale)
+
+
+def dist(group):
+    n = Counter(cc(c) or "?" for c in group)
+    return " · ".join(f"{k} {v}" for k, v in sorted(n.items(), key=lambda kv: (-kv[1], kv[0]))) or "-"
+
+
+def region_dist(group):
+    n = Counter(region_name(cc(c)) if cc(c) else "unknown" for c in group)
+    return " · ".join(f"{k} {v}" for k, v in sorted(n.items(), key=lambda kv: (-kv[1], kv[0]))) or "-"
+
+
+def journal_criterion(ctx):
+    pref = ctx["prefs"].get("journals") or {}
+    src = f" ({pref['source']})" if pref.get("source") else ""
+    if ctx["journals"]:
+        def names(lst):
+            return ", ".join(lst) if len(lst) <= 4 else f"{len(lst)} journals (see Method)"
+        parts = []
+        if ctx["required"]:
+            parts.append(f"required: {names(ctx['required'])}" + (
+                " (all of them)" if ctx["require_all"] else (" (any one qualifies)" if len(ctx["required"]) > 1 else "")))
+        if ctx["preferred"]:
+            parts.append(f"strongly preferred: {names(ctx['preferred'])}")
+        return "; ".join(parts) + f"; papers {ctx['window']}" + src
+    if pref.get("choice") == "none":
+        return "none" + src
+    return "none applied (the editor was not asked)"
+
+
+def region_criterion(ctx):
+    r, pref = ctx["region"], ctx["prefs"].get("region") or {}
+    src = f" ({pref['source']})" if pref.get("source") else ""
+    if r["mode"] == "none":
+        return ("none" + src) if pref else "none applied (the editor was not asked)"
+    s = f"at most {r['max']} per country"
+    if r["authors_cc"]:
+        s += (f", at most {r['authors_cap']} from the authors' country ({', '.join(r['authors_cc'])})"
+              if r["authors_cap"] < r["max"] else f" (authors' country: {', '.join(r['authors_cc'])})")
+    else:
+        s += " (authors' country not recorded: set authors[].country)"
+    if r["want"]:
+        s += "; at least one from each of " + ", ".join(label for label, _ in r["want"])
+    s += " in the first wave" + ("; the top list applies the same caps scaled to its size" if r["mode"] == "list" else "")
+    return s + src
 
 
 def covers(c):
@@ -111,6 +198,12 @@ def score(c, ctx):
     f = c.get("fit") or {}
     fit = round(0.5 * num(f.get("topic")) + 0.3 * num(f.get("method")) + 0.2 * num(f.get("recency")))
     stage = c.get("career_stage") if c.get("career_stage") in STAGE_PTS else "unknown"
+    c.pop("_stage_note", None)
+    phd = c.get("phd_year")
+    if (ctx["yfp"] == "early" and stage == "mid" and str(phd or "").isdigit()
+            and THIS_YEAR - int(phd) <= ctx["young"] and FULL_PROF_RE.search(c.get("position_title") or "")):
+        stage = "early_faculty"
+        c["_stage_note"] = "full Professor with a recent PhD, counted as young faculty (editor setting)"
     level = (c.get("reference_link") or {}).get("level") or "none"
     jpts = ctx["journal_pts"] if set(journal_hits(c)) & set(ctx["preferred"]) else 0
     pr = STAGE_PTS[stage] + REF_PTS.get(level, 0) + jpts + 0.30 * fit
@@ -125,6 +218,9 @@ def usable_email(c):
 
 def check_mark(v):
     return {"exact": "verified on page", "fuzzy": "on page (obfuscated/partial)", "brace_list": "on page ({a,b}@ form)",
+            "manual": "checked by hand (see verification_manual)",
+            "decoded": "page hides it; decoded with the site's own decoder (verification_manual)",
+            "encrypted": "page encrypts the address; not re-checked",
             "blocked": "page blocks bots, not re-checked", "not_found": "NOT found on cited page", "dead": "source link dead",
             "error": "could not fetch", "no_source": "no source", "none": "-"}.get(v or "", "not re-checked")
 
@@ -145,10 +241,20 @@ def warnings_for(c, young, ctx):
         w.append("email has no source URL (not shown as usable)")
     if c.get("phone") and not c.get("phone_source"):
         w.append("phone has no source URL")
+    # records added only to show an evident COI (same institution, the authors' coauthors) are not researched:
+    # skip the research checks for them
+    fit = c.get("fit") or {}
+    placeholder = ((c.get("coi") or {}).get("status") == "flagged" and not c.get("relevant_works")
+                   and not (fit.get("topic") or fit.get("method")))
+    if placeholder:
+        return w
     if not c.get("relevant_works"):
         w.append("no relevant works listed")
     if ctx["areas"] and not covers(c):
         w.append("no core-area tags (covers)")
+    if ctx["region"]["mode"] != "none" and not cc(c):
+        w.append(f"country '{c.get('country') or ''}' not recognised (regional balance needs the current "
+                 "institution's country)")
     if ctx["journals"] and not journal_checked(c):
         w.append("papers in the named journals not checked (" + ((c.get("journal_record") or {}).get("note")
                                                                   or "run journal_authors.py check") + ")")
@@ -197,73 +303,192 @@ def conflicts(a, b):
     return bool(ra & rb)
 
 
-def first_wave(rec, n, anchors, target, areas):
+def first_wave(rec, n, anchors, target, areas, region, everyone=()):
     """Pick the first invitations.
     1. for each core area, the best-ranked early-career person in the main list who covers it;
     2. remaining early-career slots by rank;
     3. `anchors` mid/senior expert(s), preferring one who covers a still-uncovered area, then by fit. The anchor may
        come from the reserve list, because a strongly early-career main list often has no mid/senior person at all;
-    4. top up from the main list;
+    4. top up from the main list (with a regional balance, also from the reserve);
     5. if an area is still uncovered, swap in the best-ranked recommended person who covers it for the lowest-ranked
-       pick whose areas the others still cover.
-    Always at most one per institution, one per cited-paper group, and one per recorded research group."""
+       pick whose areas the others still cover;
+    6. regional targets: for each wanted region with nobody in the wave, swap in its best-ranked recommended person for
+       a pick from the most-represented country, keeping coverage, the anchor and the other targets.
+    Always at most one per institution, one per cited-paper group, and one per recorded research group. The regional
+    caps are kept in steps 1-4 and 6; expertise coverage (step 5) may exceed them, and the report says so.
+    Returns (picks, notes)."""
     top = rec[:target]
     letters = [a for a, _ in areas]
-    picked = []
+    picked, notes = [], []
+    on = region["mode"] != "none"
 
     def free(c, group=None):
         group = picked if group is None else group
         return c not in group and not any(conflicts(c, p) for p in group)
 
+    def fits(c, group=None):
+        group = picked if group is None else group
+        code = cc(c)
+        return not (on and code) or sum(1 for p in group if cc(p) == code) < cap_for(code, region)
+
     def covered(group=None):
         return {a for p in (picked if group is None else group) for a in covers(p)}
+
+    def n_exp(group):
+        return sum(1 for p in group if p["_stage"] in ("mid", "senior"))
 
     early = [c for c in top if c["_stage"] in EARLY]
     other = [c for c in rec if c["_stage"] in ("mid", "senior")]
     for a in letters:
         if a in covered() or len(picked) >= n - anchors:
             continue
-        c = next((c for c in early if a in covers(c) and free(c)), None)
+        c = next((c for c in early if a in covers(c) and free(c) and fits(c)), None)
         if c:
             picked.append(c)
     for c in early:
         if len(picked) >= n - anchors:
             break
-        if free(c):
+        if free(c) and fits(c):
             picked.append(c)
     for _ in range(anchors):
         if len(picked) >= n:
             break
         unc = set(letters) - covered()
-        pool = sorted((c for c in other if free(c)), key=lambda c: (-len(unc & set(covers(c))), -c["_fit"], c["_rank"]))
-        if pool:
+        pool = sorted((c for c in other if free(c)),
+                      key=lambda c: (not fits(c), -len(unc & set(covers(c))), -c["_fit"], c["_rank"]))
+        # an anchor that breaks a regional cap is taken only if it covers a missing area
+        if pool and (fits(pool[0]) or unc & set(covers(pool[0]))):
             picked.append(pool[0])
-    for c in top:
+    for c in top + (rec[target:] if on else []):
         if len(picked) >= n:
             break
-        if free(c):
+        if free(c) and fits(c):
             picked.append(c)
     for a in letters:
         if a in covered():
             continue
-        for c in (c for c in rec if a in covers(c) and c not in picked):
-            done = False
-            for victim in sorted(picked, key=lambda p: -p["_rank"]):
-                rest = [p for p in picked if p is not victim]
-                n_exp = sum(1 for p in rest + [c] if p["_stage"] in ("mid", "senior"))
-                if set(covers(victim)) - covered(rest) or not free(c, rest) or (anchors and n_exp < min(
-                        anchors, sum(1 for p in picked if p["_stage"] in ("mid", "senior")))):
-                    continue
-                picked.remove(victim)
+        opts = [c for c in rec if a in covers(c) and c not in picked]
+        if len(picked) < n:
+            c = next((c for c in opts if free(c) and fits(c)), None) or next((c for c in opts if free(c)), None)
+            if c:
                 picked.append(c)
-                done = True
-                break
+                continue
+        done = False
+        for need_fit in (True, False):              # prefer a swap that keeps the regional caps
+            for c in opts:
+                for victim in sorted(picked, key=lambda p: -p["_rank"]):
+                    rest = [p for p in picked if p is not victim]
+                    if set(covers(victim)) - covered(rest) or not free(c, rest) or (need_fit and not fits(c, rest)):
+                        continue
+                    if anchors and n_exp(rest + [c]) < min(anchors, n_exp(picked)):
+                        continue
+                    picked.remove(victim)
+                    picked.append(c)
+                    done = True
+                    break
+                if done:
+                    break
             if done:
                 break
+    if on:
+        for label, codes in region["want"]:
+            if any(cc(p) in codes for p in picked):
+                continue
+            here = [c for c in rec if cc(c) in codes]
+            done = False
+            for c in (c for c in here if c not in picked):
+                if len(picked) < n and free(c) and fits(c):
+                    picked.append(c)
+                    done = True
+                    break
+                count = Counter(cc(p) for p in picked)
+                for victim in sorted(picked, key=lambda p: (-count[cc(p)], -p["_rank"])):
+                    rest = [p for p in picked if p is not victim]
+                    if set(covers(victim)) - covered(rest) - set(covers(c)):
+                        continue                    # would uncover an expertise area
+                    if not free(c, rest) or not fits(c, rest):
+                        continue
+                    if anchors and n_exp(rest + [c]) < min(anchors, n_exp(picked)):
+                        continue
+                    if any(any(cc(p) in w for p in picked) and not any(cc(p) in w for p in rest + [c])
+                           for _, w in region["want"]):
+                        continue                    # would lose another regional target
+                    picked.remove(victim)
+                    picked.append(c)
+                    done = True
+                    break
+                if done:
+                    break
+            if not done:
+                k = sum(1 for c in everyone if cc(c) in codes)
+                notes.append(f"⚠ No one from {label} in the first wave: " + (
+                    f"{len(here)} recommended candidate(s) there, but each would break an expertise-area, COI or "
+                    "diversity rule" if here else
+                    f"no recommended candidate there (fit ≥ 50, usable email, no COI flag); researched {k} from there")
+                    + ". Research more people from there (Steps 3-5) rather than relax a rule.")
+        count = Counter(cc(p) for p in picked if cc(p))
+        for code, k in sorted(count.items()):
+            if k > cap_for(code, region):
+                notes.append(f"⚠ The first wave has {k} from {code} (cap {cap_for(code, region)}): needed to cover "
+                             "an expertise area that no one else eligible covers.")
+        if len(picked) < n:
+            notes.append(f"⚠ The first wave has only {len(picked)} of {n}: no further recommended candidate fits the "
+                         "regional caps and the diversity rules. Research people from other countries.")
+        unknown = [p.get("full_name") for p in picked if not cc(p)]
+        if unknown:
+            notes.append("⚠ Country not recorded for: " + ", ".join(unknown) + " (not counted in the regional caps).")
     picked.sort(key=lambda c: c["_rank"])
     for c in picked:
         c["_wave"] = True
-    return picked
+    return picked, notes
+
+
+def list_balance(rec, target, region, n_wave):
+    """List mode: the top-`target` list keeps the first-wave caps scaled to its size and has at least one person from
+    each wanted region when one is recommended. People moved out stay in the reserve, ranked by priority.
+    Returns (new order, notes, size of the top list)."""
+    if region["mode"] != "list":
+        return rec, [], target
+    scale = target / max(1, n_wave)
+    top, over, notes = [], [], []
+    for c in rec:
+        code = cc(c)
+        if len(top) < target and sum(1 for p in top if cc(p) == code and code) < cap_for(code, region, scale):
+            top.append(c)
+        else:
+            if len(top) < target:
+                c["_region_note"] = (f"moved to the reserve by the regional cap ({cap_for(code, region, scale)} from "
+                                     f"{code} in the top {target})")
+            over.append(c)
+    for label, codes in region["want"]:
+        if any(cc(p) in codes for p in top):
+            continue
+        c = next((c for c in over if cc(c) in codes), None)
+        if not c:
+            continue                                # the first-wave note reports the shortfall
+        over.remove(c)
+        if len(top) >= target:
+            count = Counter(cc(p) for p in top)
+            keep = [w for _, w in region["want"] if any(cc(p) in w for p in top)]
+            victims = [p for p in top if all(any(cc(q) in w for q in top if q is not p) for w in keep)]
+            victim = sorted(victims, key=lambda p: (-count[cc(p)], -top.index(p)))[0]
+            top.remove(victim)
+            victim["_region_note"] = f"moved to the reserve so that {label} is represented in the top {target}"
+            over.append(victim)
+        c["_region_note"] = f"moved up so that {label} is represented in the top {target}"
+        top.append(c)
+    key = lambda c: (-c["_priority"], -c["_fit"], c.get("full_name") or "")  # noqa: E731
+    order = sorted(top, key=key) + sorted(over, key=key)
+    for i, c in enumerate(order, 1):
+        c["_rank"] = i
+    n_moved = sum(1 for c in over if c.get("_region_note"))
+    if n_moved:
+        notes.append(f"Regional balance moved {n_moved} candidate(s) from the top {target} to the reserve "
+                     "(see each person's details).")
+    if len(top) < target and over:
+        notes.append(f"⚠ Only {len(top)} candidates fit the regional caps in the top {target}; the rest are in the "
+                     "reserve. Research people from other countries to fill the list.")
+    return order, notes, len(top)
 
 
 def coverage_lines(group, areas, label):
@@ -326,6 +551,8 @@ def person_md(c, ctx, heading_prefix=""):
     stage_line = f"- **Career stage:** {STAGE_LABEL.get(c['_stage'], c['_stage'])}"
     if c.get("stage_basis"):
         stage_line += f": {c['stage_basis']}"
+    if c.get("_stage_note"):
+        stage_line += f" [{c['_stage_note']}]"
     if c.get("position_source"):
         stage_line += f" ({link('source', c['position_source'])}; {check_mark(v.get('position'))})"
     lines.append(stage_line)
@@ -375,6 +602,8 @@ def person_md(c, ctx, heading_prefix=""):
         lines.append(f"- **⚑ Link to an opposed reviewer:** {opposed_md(c)}")
     if c.get("same_group_as"):
         lines.append("- **Same research group as:** " + ", ".join(c["same_group_as"]) + " (never in the same wave)")
+    if c.get("_region_note"):
+        lines.append(f"- **Regional balance:** {c['_region_note']}")
     if c.get("notes"):
         lines.append(f"- **Notes:** {c['notes']}")
     if c.get("_warn"):
@@ -384,7 +613,8 @@ def person_md(c, ctx, heading_prefix=""):
 
 
 def table_md(rows, ctx, wave=False):
-    cols = ["Rank" if wave else "#", "Name", "Stage", "Position, affiliation", "Email", "Phone", "Reference link"]
+    cols = ["Rank" if wave else "#", "Name", "Stage", "Position, affiliation", "Country", "Email", "Phone",
+            "Reference link"]
     if ctx["journals"]:
         cols.append("Named journals")
     if ctx["areas"]:
@@ -396,8 +626,8 @@ def table_md(rows, ctx, wave=False):
         ref = REF_LABEL[c["_level"]] + (f" {rl.get('refs')}" if rl.get("refs") and c["_level"] in ("lead", "coauthor") else "")
         name = cell(c.get("full_name")) + (" ⚑" if opposed_notes(c) else "")
         vals = [c.get("_rank", "-"), name, STAGE_LABEL.get(c["_stage"]),
-                f"{cell(c.get('position_title'))}, {cell(c.get('institution'))}", cell(c.get("email")),
-                cell(c.get("phone")), cell(ref)]
+                f"{cell(c.get('position_title'))}, {cell(c.get('institution'))}", cc(c) or cell(c.get("country")),
+                cell(c.get("email")), cell(c.get("phone")), cell(ref)]
         if ctx["journals"]:
             vals.append(cell(journal_text(c, 2) or ("not checked" if not journal_checked(c) else "none")))
         if ctx["areas"]:
@@ -407,14 +637,15 @@ def table_md(rows, ctx, wave=False):
     return out
 
 
-def write_md(path, profile, sec, wave, args, stats, ctx):
+def write_md(path, profile, sec, wave, args, stats, ctx, notes=()):
     title = profile.get("title") or "manuscript"
     ed = (profile.get("editor") or {}).get("name") or "the editor"
     rec = sec["recommended"]
-    top = rec[:args.target]
-    reserve = rec[args.target:]
+    top = rec[:args.top_n]
+    reserve = rec[args.top_n:]
     L = [f"# Reviewer recommendations: {profile.get('manuscript_id') or ''} {title}".replace("  ", " "), "",
          f"Prepared {date.today().isoformat()} for {ed}" + (f" · Journal: {profile['journal']}" if profile.get("journal") else ""),
+         "", f"Journal criterion: {journal_criterion(ctx)}  ", f"Regional criterion: {region_criterion(ctx)}",
          "", "> Confidential: personal contact data linked to a manuscript under review. Do not share.", "",
          "## Summary", ""]
     cnt = {}
@@ -456,6 +687,9 @@ def write_md(path, profile, sec, wave, args, stats, ctx):
     L.append(f"- Listed separately: COI-flagged {len(sec['coi'])}, PhD students {len(sec['students'])}, "
              + (f"no required-journal paper {len(sec['journal'])}, " if ctx["required"] else "")
              + f"need contact {len(sec['contact'])}, partial fit {len(sec['backup'])}, excluded {len(sec['excluded'])}")
+    L.append(f"- Countries (current institution): top {len(top)}: {dist(top)}; first wave: {dist(wave)}"
+             + (f"; authors: {', '.join(ctx['region']['authors_cc'])}" if ctx["region"]["authors_cc"] else ""))
+    L.append(f"- Regions: top {len(top)}: {region_dist(top)}")
     n_opp = sum(1 for c in rec if opposed_notes(c))
     if n_opp:
         L.append(f"- ⚑ {n_opp} recommended candidate(s) coauthored with a reviewer the authors opposed (kept, marked ⚑)")
@@ -466,8 +700,11 @@ def write_md(path, profile, sec, wave, args, stats, ctx):
         L.append(f"- {n_warn} recommended candidate(s) have a ⚠ check item in their details")
     rule = (f"Early-career first, plus {args.anchors} experienced anchor reviewer(s) when available"
             + ("; every core expertise area covered when the pool allows" if ctx["areas"] else "")
-            + "; at most one per institution and one per cited paper.")
+            + "; at most one per institution, cited paper and research group"
+            + (f"; regional balance: {region_criterion(ctx)}" if ctx["region"]["mode"] != "none" else "") + ".")
     L += ["", f"## Suggested first invitations ({len(wave)})", "", rule, ""]
+    if notes:
+        L += list(notes) + [""]
     deep = [c for c in wave if c["_rank"] > len(top)]
     if deep:
         names = ", ".join("#%s %s" % (c["_rank"], c.get("full_name") or "") for c in deep)
@@ -476,6 +713,7 @@ def write_md(path, profile, sec, wave, args, stats, ctx):
     L += table_md(wave, ctx, wave=True)
     if ctx["areas"]:
         L += ["", "Expertise coverage of the first wave:", ""] + coverage_lines(wave, ctx["areas"], "first wave")
+    L += ["", f"Countries of the first wave: {dist(wave)} ({region_dist(wave)})."]
     L += ["", f"## Ranked recommendations (top {len(top)})", ""]
     L += table_md(top, ctx)
     if ctx["areas"]:
@@ -521,6 +759,9 @@ def write_md(path, profile, sec, wave, args, stats, ctx):
           + "+ 0.30 × fit. Fit = 0.5 topic + 0.3 method + 0.2 recency, rated from each person's published work.",
           f"- Young faculty / early researcher = about {args.young_years} years or less since PhD; the basis is the title "
           "on an official page and the PhD year, never age or name."]
+    L.append(f"- Journal criterion: {journal_criterion(ctx)}.")
+    L.append(f"- Regional criterion: {region_criterion(ctx)}. Country = the country of the current institution on the "
+             "official page cited for the position; it is never inferred from names.")
     if ctx["journals"]:
         jl = ", ".join("%s = %s (%s)" % (j["short"], j["name"], j["mode"]) for j in ctx["journals"])
         L.append(f"- Named journals: {jl}. "
@@ -545,7 +786,8 @@ def write_md(path, profile, sec, wave, args, stats, ctx):
 # ---------------------------------------------------------------- excel
 
 COLS = [("Rank", 6), ("First wave", 8), ("Priority", 8), ("Name", 24), ("Career stage", 16), ("Position (as listed)", 26),
-        ("PhD", 14), ("Department", 26), ("Institution", 28), ("Country", 10), ("Email", 28), ("Email check", 16),
+        ("PhD", 14), ("Department", 26), ("Institution", 28), ("Country", 10), ("Region", 14), ("Email", 28),
+        ("Email check", 16),
         ("Phone", 18), ("Phone check", 14), ("Homepage", 30), ("Google Scholar", 30), ("ORCID", 22),
         ("Reference link", 22), ("Cited refs", 10), ("Covers", 8), ("Named-journal papers", 24), ("Fit", 6),
         ("Topic", 6), ("Method", 7), ("Recency", 8), ("Relevant works", 50), ("Can judge", 40),
@@ -567,13 +809,15 @@ def row_of(c):
     jt = journal_text(c) or ("" if not c.get("journal_record") else ("none" if journal_checked(c) else "not checked"))
     return [c.get("_rank"), "yes" if c.get("_wave") else "", c["_priority"], c.get("full_name"),
             STAGE_LABEL.get(c["_stage"]), c.get("position_title"), phd, c.get("department"), c.get("institution"),
-            c.get("country"), c.get("email"), check_mark(v.get("email")) if c.get("email") else "",
+            c.get("country"), region_name(cc(c)) if cc(c) else "", c.get("email"),
+            check_mark(v.get("email")) if c.get("email") else "",
             c.get("phone"), check_mark(v.get("phone")) if c.get("phone") else "", c.get("homepage"),
             p.get("google_scholar"), orcid, REF_LABEL.get(c["_level"]),
             ", ".join(str(x) for x in rl.get("refs") or []), ", ".join(covers(c)), jt, c["_fit"], f.get("topic"),
             f.get("method"), f.get("recency"), works, f.get("judge"), "; ".join(c.get("review_signals") or []),
             coi_md(c) if not c.get("_excluded") else c["_excluded"], opposed_md(c), c.get("notes"),
-            "; ".join(c.get("_warn") or []), c.get("email_source"), c.get("phone_source"), c.get("position_source"),
+            "; ".join((c.get("_warn") or []) + ([c["_region_note"]] if c.get("_region_note") else [])),
+            c.get("email_source"), c.get("phone_source"), c.get("position_source"),
             c.get("checked_at")]
 
 
@@ -652,7 +896,9 @@ def write_xlsx(path, sec, ref_authors, profile, args, ctx):
              "Stage points: young faculty 50, postdoc/early researcher 45, mid 25, senior 15, unknown 20",
              "Reference points: lead author of cited work 20, coauthor of cited work 14, cites key refs 8, none 0",
              "Fit = 0.5 topic + 0.3 method + 0.2 recency (0-100 each)",
-             f"Early career = about {args.young_years} years or less since PhD (title on official page + PhD year)"]
+             f"Early career = about {args.young_years} years or less since PhD (title on official page + PhD year)",
+             f"Journal criterion: {journal_criterion(ctx)}",
+             f"Regional criterion: {region_criterion(ctx)} (country of the current institution, never inferred from names)"]
     if ctx["areas"]:
         lines.append("Core expertise areas (Covers column): " + "; ".join(f"{a} = {t}" for a, t in ctx["areas"]))
     if ctx["journals"]:
@@ -686,6 +932,7 @@ def main():
     args.target = args.target or int(settings.get("target") or 15)
     args.young_years = args.young_years or int(settings.get("young_years") or 10)
     ctx = make_ctx(profile)
+    ctx["young"] = args.young_years
     cands = load_json(work / "candidates.json")
     if not cands:
         sys.exit("no candidates.json (or it is empty)")
@@ -695,21 +942,26 @@ def main():
         sys.exit(f"duplicate candidate ids: {sorted(dup)}")
 
     sec = assign(cands, args.fit_min, args.young_years, ctx)
-    wave = first_wave(sec["recommended"], args.first_wave, args.anchors, args.target, ctx["areas"])
+    sec["recommended"], list_notes, args.top_n = list_balance(sec["recommended"], args.target, ctx["region"],
+                                                              args.first_wave)
+    everyone = [c for c in cands if not c.get("_excluded")]
+    wave, wave_notes = first_wave(sec["recommended"], args.first_wave, args.anchors, args.top_n, ctx["areas"],
+                                  ctx["region"], everyone)
+    notes = list_notes + wave_notes
     coverage = next(((c.get("coi") or {}).get("coverage") for c in cands if (c.get("coi") or {}).get("coverage")), None)
     stats = {"coverage": coverage}
-    if len(sec["recommended"]) < args.target:
+    if min(len(sec["recommended"]), args.top_n) < args.target:
         stats["shortfall_hint"] = ("Shortfall: search the citation network more widely (more key references, earlier "
                                    "years), recent issues of the target journal, and workshop/special-session organizers "
                                    "in the field; then re-run."
                                    + (" With a required journal: run journal_authors.py find with more pages or an "
                                       "earlier --since, or list the people in 'no required-journal paper' for the editor."
                                       if ctx["required"] else ""))
-    write_md(out / "reviewer_recommendations.md", profile, sec, wave, args, stats, ctx)
+    write_md(out / "reviewer_recommendations.md", profile, sec, wave, args, stats, ctx, notes)
     write_xlsx(out / "reviewer_recommendations.xlsx", sec, load_json(work / "reference_authors.json", []), profile, args,
                ctx)
 
-    top = sec["recommended"][:args.target]
+    top = sec["recommended"][:args.top_n]
     print(f"recommended {len(sec['recommended'])} (shown as top {len(top)}), COI-flagged {len(sec['coi'])}, "
           f"students {len(sec['students'])}, "
           + (f"no required-journal paper {len(sec['journal'])}, " if ctx["required"] else "")
@@ -720,8 +972,17 @@ def main():
         unc = [a for a, _ in ctx["areas"] if not any(a in covers(c) for c in wave)]
         if unc:
             print(f"  ⚠ first wave does not cover {', '.join(unc)} (no eligible recommended candidate covers it)")
+    print(f"countries: top {len(top)}: {dist(top)}; first wave: {dist(wave)}")
+    print(f"journal criterion: {journal_criterion(ctx)}\nregional criterion: {region_criterion(ctx)}")
+    for n_ in notes:
+        print(f"  {n_}")
+    if not ctx["journals"] and not ctx["prefs"].get("journals"):
+        print("  ⚠ no journal preference recorded: ask the editor (Step 1) or set preferences.journals")
+    if not ctx["prefs"].get("region") and ctx["region"]["mode"] == "none":
+        print("  ⚠ no regional preference recorded: ask the editor (Step 1) or set preferences.region")
     for c in top:
-        print(f"  {c['_rank']:>2}. {c['_priority']:5.1f}  {c.get('full_name', '')[:26]:26} {STAGE_LABEL[c['_stage']]:27} "
+        print(f"  {c['_rank']:>2}. {c['_priority']:5.1f}  {c.get('full_name', '')[:26]:26} {cc(c) or '?':2} "
+              f"{STAGE_LABEL[c['_stage']]:27} "
               f"{REF_LABEL[c['_level']][:26]:26} fit {c['_fit']:>3}"
               + (f" {','.join(covers(c)):5}" if ctx["areas"] else "")
               + (f" {journal_text(c)[:22]:22}" if ctx["journals"] else "")

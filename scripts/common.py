@@ -259,3 +259,112 @@ def title_in_text(title, text, thresh=0.8):
         return False
     body = set(norm_text(text).split())
     return sum(1 for t in tt if t in body) / len(tt) >= thresh
+
+
+# ---------------------------------------------------------------- countries and regions
+# A candidate's country is the country of their CURRENT institution, as its official page shows it. It is never inferred
+# from a person's name, ethnicity or language. These helpers only normalise the recorded country text.
+
+REGIONS = {
+    "EAS": ("East Asia", "CN HK MO TW KR JP MN"),
+    "SEA": ("Southeast Asia", "SG MY TH VN ID PH BN KH LA MM"),
+    "SAS": ("South Asia", "IN PK BD LK NP"),
+    "MDE": ("Middle East", "AE SA QA IL TR IR JO KW OM BH LB IQ"),
+    "EUR": ("Europe", "GB IE FR DE NL BE LU CH AT IT ES PT SE NO DK FI IS PL CZ SK HU SI HR RS BA ME MK AL GR CY MT "
+                      "RO BG EE LV LT UA BY MD RU"),
+    "NAM": ("North America", "US CA"),
+    "LAM": ("Latin America", "MX BR AR CL CO PE UY EC VE BO PY CR PA CU GT"),
+    "OCE": ("Oceania", "AU NZ"),
+    "AFR": ("Africa", "ZA EG NG KE MA TN DZ ET GH UG TZ RW SN CM"),
+}
+REGION_OF = {cc: key for key, (_, ccs) in REGIONS.items() for cc in ccs.split()}
+REGION_ALIASES = {"EU": "EUR", "EUROPE": "EUR", "EASTASIA": "EAS", "SOUTHEASTASIA": "SEA", "SOUTHASIA": "SAS",
+                  "MIDDLEEAST": "MDE", "NORTHAMERICA": "NAM", "LATINAMERICA": "LAM", "SOUTHAMERICA": "LAM",
+                  "OCEANIA": "OCE", "AFRICA": "AFR"}
+# the Americas = North + Latin America
+REGION_GROUPS = {"AME": ("the Americas", "NAM LAM"), "AMERICAS": ("the Americas", "NAM LAM"),
+                 "THEAMERICAS": ("the Americas", "NAM LAM")}
+
+COUNTRY_NAMES = {
+    "CN": "China", "HK": "Hong Kong", "MO": "Macao", "TW": "Taiwan", "KR": "Korea", "JP": "Japan", "MN": "Mongolia",
+    "SG": "Singapore", "MY": "Malaysia", "TH": "Thailand", "VN": "Vietnam", "ID": "Indonesia", "PH": "Philippines",
+    "BN": "Brunei", "KH": "Cambodia", "LA": "Laos", "MM": "Myanmar", "IN": "India", "PK": "Pakistan", "BD": "Bangladesh",
+    "LK": "Sri Lanka", "NP": "Nepal", "AE": "United Arab Emirates", "SA": "Saudi Arabia", "QA": "Qatar", "IL": "Israel",
+    "TR": "Turkey", "IR": "Iran", "JO": "Jordan", "KW": "Kuwait", "OM": "Oman", "BH": "Bahrain", "LB": "Lebanon",
+    "IQ": "Iraq", "GB": "United Kingdom", "IE": "Ireland", "FR": "France", "DE": "Germany", "NL": "Netherlands",
+    "BE": "Belgium", "LU": "Luxembourg", "CH": "Switzerland", "AT": "Austria", "IT": "Italy", "ES": "Spain",
+    "PT": "Portugal", "SE": "Sweden", "NO": "Norway", "DK": "Denmark", "FI": "Finland", "IS": "Iceland", "PL": "Poland",
+    "CZ": "Czechia", "SK": "Slovakia", "HU": "Hungary", "SI": "Slovenia", "HR": "Croatia", "RS": "Serbia",
+    "BA": "Bosnia and Herzegovina", "ME": "Montenegro", "MK": "North Macedonia", "AL": "Albania", "GR": "Greece",
+    "CY": "Cyprus", "MT": "Malta", "RO": "Romania", "BG": "Bulgaria", "EE": "Estonia", "LV": "Latvia", "LT": "Lithuania",
+    "UA": "Ukraine", "BY": "Belarus", "MD": "Moldova", "RU": "Russia", "US": "United States", "CA": "Canada",
+    "MX": "Mexico", "BR": "Brazil", "AR": "Argentina", "CL": "Chile", "CO": "Colombia", "PE": "Peru", "UY": "Uruguay",
+    "EC": "Ecuador", "VE": "Venezuela", "BO": "Bolivia", "PY": "Paraguay", "CR": "Costa Rica", "PA": "Panama",
+    "CU": "Cuba", "GT": "Guatemala", "AU": "Australia", "NZ": "New Zealand", "ZA": "South Africa", "EG": "Egypt",
+    "NG": "Nigeria", "KE": "Kenya", "MA": "Morocco", "TN": "Tunisia", "DZ": "Algeria", "ET": "Ethiopia", "GH": "Ghana",
+    "UG": "Uganda", "TZ": "Tanzania", "RW": "Rwanda", "SN": "Senegal", "CM": "Cameroon",
+}
+_COUNTRY_ALIASES = {
+    "peoplesrepublicofchina": "CN", "prchina": "CN", "prc": "CN", "mainlandchina": "CN", "chn": "CN",
+    "southkorea": "KR", "republicofkorea": "KR", "korearepublicof": "KR", "kor": "KR", "rok": "KR",
+    "usa": "US", "unitedstatesofamerica": "US", "us": "US", "america": "US",
+    "uk": "GB", "greatbritain": "GB", "england": "GB", "scotland": "GB", "wales": "GB", "northernireland": "GB",
+    "gbr": "GB", "deu": "DE", "fra": "FR", "jpn": "JP", "ita": "IT", "esp": "ES", "can": "CA", "aus": "AU",
+    "czechrepublic": "CZ", "turkiye": "TR", "russianfederation": "RU",
+    "uae": "AE", "holland": "NL", "thenetherlands": "NL", "macau": "MO",
+    "republicofchinataiwan": "TW", "islamicrepublicofiran": "IR", "republicofireland": "IE",
+}
+_BY_NAME = {re.sub(r"[^a-z]", "", strip_accents(v).lower()): k for k, v in COUNTRY_NAMES.items()}
+
+
+def country_code(text):
+    """ISO 3166 alpha-2 code from recorded country text ('China', 'Hong Kong SAR, China', 'Republic of Korea', 'USA',
+    'KR'); None if unknown. Looks only at the country field, never at a person's name."""
+    if not text:
+        return None
+    raw = strip_accents(str(text)).strip()
+    if re.fullmatch(r"[A-Za-z]{2}", raw) and raw.upper() in COUNTRY_NAMES:
+        return raw.upper()
+    low = raw.lower()
+    for pat, cc in (("hong kong", "HK"), ("macao", "MO"), ("macau", "MO"), ("taiwan", "TW")):
+        if pat in low:                      # before 'China': 'Hong Kong SAR, China' is HK
+            return cc
+    for part in [low] + [p for p in reversed(re.split(r"[,;/()]", low)) if p.strip()]:
+        key = re.sub(r"[^a-z]", "", part)
+        if key in _COUNTRY_ALIASES:
+            return _COUNTRY_ALIASES[key]
+        if key in _BY_NAME:
+            return _BY_NAME[key]
+        if key == "korea":
+            return "KR"
+    return None
+
+
+def region_spec(x):
+    """Parse one entry of region_balance.want: a country ('KR', 'Korea'), a region key or name ('EUR', 'Europe'), or
+    'the Americas'. Returns (label, set of country codes) or None."""
+    key = re.sub(r"[^A-Za-z]", "", str(x or "")).upper()
+    if not key:
+        return None
+    if key in REGION_GROUPS:
+        label, regs = REGION_GROUPS[key]
+        return label, {cc for r in regs.split() for cc in REGIONS[r][1].split()}
+    key = REGION_ALIASES.get(key, key)
+    if key in REGIONS:
+        return REGIONS[key][0], set(REGIONS[key][1].split())
+    cc = country_code(x)
+    return (f"{COUNTRY_NAMES[cc]} ({cc})", {cc}) if cc else None
+
+
+def region_name(cc):
+    return REGIONS[REGION_OF[cc]][0] if cc in REGION_OF else "other"
+
+
+def openalex_country_filter(codes):
+    """'KR|US|DE' for an OpenAlex `authorships.institutions.country_code` filter, from codes or region keys."""
+    out = []
+    for x in codes:
+        spec = region_spec(x)
+        if spec:
+            out += sorted(spec[1])
+    return "|".join(dict.fromkeys(out))

@@ -9,14 +9,16 @@
 │                                   Backups, Excluded, Reference authors, Method
 └── work/                           working files (keep them; re-runs and follow-ups use them)
     ├── manuscript.txt, front_matter.txt, references.json, references_raw.txt   extract_manuscript.py
+    ├── manuscript_meta.json        extract_manuscript.py: target journal, manuscript id, article type from the cover page
     ├── manuscript_profile.json     you write this (below)
     ├── references_resolved.json, reference_authors.json                        resolve_references.py
-    ├── network_authors.json        network_expand.py
+    ├── network_authors.json        network_expand.py (network_authors_<codes>.json with --country)
     ├── journal_authors.json        journal_authors.py find (only when the editor named journals)
     ├── longlist.json               you write this: names chosen for deep research, with hints
     ├── research/batch_*.json       research agents write these
     ├── research/queries_*.txt      every web search / API query sent (confidentiality audit)
     ├── candidates.json             merge_candidates.py, coi_check.py, verify_contacts.py
+    ├── merge_log.json              merge_candidates.py: which batch files were merged (so re-merges skip them)
     ├── coi_coauthors.json          coi_check.py
     └── cache/                      API response cache (re-runs cost no API credits)
 ```
@@ -31,11 +33,12 @@ The `//` comments below explain the fields; real files are plain JSON without co
 {
   "manuscript_file": "/abs/path/to/manuscript.pdf",
   "manuscript_id": "TRO-26-1234",            // from the editor or the PDF header; null if unknown
-  "journal": "IEEE Transactions on Robotics", // null if unknown
+  "journal": "IEEE Transactions on Robotics", // target journal (manuscript_meta.json); fill it even when no journal
+                                              // criterion is used
   "title": "...",                             // used only locally and in the report header, never in searches
   "anonymized": false,                        // true if the PDF hides the authors (then authors come from the editor)
   "authors": [
-    {"name": "Sam Author", "affiliation": "Example University of Technology",
+    {"name": "Sam Author", "affiliation": "Example University of Technology", "country": "Country",
      "affiliations": [], "email": "...", "orcid": null, "oa_ids": ["A5012345678"]}
   ],
   "keywords": ["..."],                        // the manuscript's own keywords
@@ -51,12 +54,20 @@ The `//` comments below explain the fields; real files are plain JSON without co
     {"name": "International Journal of Control, Automation and Systems", "short": "IJCAS", "issn": "1598-6446",
      "mode": "required"}                      // required | preferred (ask the editor); source_id is filled in by
   ],                                          // journal_authors.py
+  "preferences": {                            // the Step-1 answers, stated in the report header and Method sheet
+    "journals": {"choice": "target", "mode": "preferred", "source": "editor answer"},   // choice: none | target |
+                                              // refs | named; source: editor answer | request | editor_profile default
+    "region": {"choice": "wave", "source": "editor_profile default"}                     // choice: none | wave | list
+  },
   "author_suggested": ["Name"],               // optional, from the editor
   "opposed": [{"name": "Name", "oa_ids": ["A..."]}],   // optional: excluded, with their lab members and former
                                               // students; oa_ids let coi_check.py mark their coauthors (plain names work too)
   "already_contacted": [{"name": "...", "status": "declined"}],   // optional: declined people are excluded
   "settings": {"target": 15, "coi_years": 5, "young_years": 10, "first_wave": 5, "anchors": 1,
-               "journal_years": 5, "journal_points": 10, "journal_require": "any"}
+               "journal_years": 5, "journal_points": 10, "journal_require": "any",
+               "region_balance": {"mode": "wave", "max_per_country": 2, "authors_country_cap": 2,
+                                  "want": ["KR", "EUR"]},     // mode none | wave | list (criteria.md "Regional balance")
+               "young_full_professor": "mid"}               // mid (default) | early (criteria.md "Career stage")
 }
 ```
 
@@ -110,7 +121,12 @@ The `//` comments below explain the fields; real files are plain JSON without co
   "excluded": null,                              // or "manuscript author" | "editor" | "opposed by authors" | "declined" | reason
   "notes": "Moved institutions in 2025; older papers show the old address.",
   "checked_at": "2026-12-08",
-  "verification": {}                             // set by verify_contacts.py; do not write by hand
+  "verification": {},                            // set by verify_contacts.py; do not write by hand
+  "verification_manual": {                       // optional: a hand check the script cannot repeat (written by the
+    "email": {"status": "decoded",               // main thread): manual = seen on the page by hand (e.g. curl);
+              "value": "alex.example@example-univ.edu",  // decoded = shown only via the site's own decoder.
+              "url": "https://www.example-univ.edu/people/...",  // Counts only while value equals the record.
+              "how": "page's tsites email decoder", "checked_at": "2026-12-09"}}
 }
 ```
 
@@ -120,6 +136,8 @@ Field rules:
 - `coi.items` written by research agents have `"source": "agent"`. `coi_check.py` adds `"source": "auto"` items and sets `status`/`coverage`; it keeps agent items.
 - Opposed reviewers: an agent who finds that a candidate is a current lab member or former student/advisee of one writes `{"type": "opposed_lab", "severity": "exclude", "detail": "...", "url": "...", "source": "agent"}`. `coi_check.py` adds `{"type": "opposed_coauthor", "severity": "note"}` for recent coauthors, and the report marks them ⚑.
 - `covers` uses the letters of `core_expertise`. Tag an area only when the person's own work is in it. "Could follow it" is not enough.
+- `country` is the country of the current institution, as the official page cited for the position shows it, in English. It drives the regional balance and the Country/Region columns. It is never inferred from the person's name.
+- `position_title` is verbatim, in the page's language. A translation goes in `stage_basis`, never in brackets after the title.
 - `same_group_as` names other candidates who share this person's lab now or did recently: labmates, a former PhD student and their advisor, a postdoc and their host. One wave never takes two of them, even after one of them has moved to another institution. Use it for lab relations only; ordinary coauthors without a shared lab don't count.
 - `excluded` people stay in the file so the report can show that they were considered and why they were left out.
 

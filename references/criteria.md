@@ -7,7 +7,8 @@ The editor's priorities, in order:
 3. **Expertise is the floor.** A candidate must be able to judge the work. Early-career status never rescues a poor fit: fit below 50 goes to the backup list.
 4. **Independence.** Possible conflicts are checked, flagged and listed separately with evidence. They are not dropped silently; the editor decides.
 5. **Coverage.** The first invitations together cover every core expertise area the paper needs.
-6. **Named journals** (only when the editor gives them). A required journal is a hard filter for the main list. A strongly preferred journal adds priority, and the search continues outside it.
+6. **Journal criterion** (asked once in Step 1). A required journal is a hard filter for the main list. A strongly preferred journal adds priority, and the search continues outside it.
+7. **Regional balance** (asked once in Step 1). Per-country caps and wanted regions for the first wave, or the whole list. They apply after expertise coverage, the fit floor and COI, never instead of them.
 
 These came from an earlier conference reviewer-assignment tool and the editor's instructions. Journal-specific changes: one manuscript at a time, COI checked, and author-suggested or opposed reviewers are handled.
 
@@ -16,6 +17,7 @@ These came from an earlier conference reviewer-assignment tool and the editor's 
 - Reference link levels
 - Expertise fit rating (anchors)
 - Named journals
+- Regional balance
 - Priority score and sections
 - First-wave invitations
 - COI screen
@@ -34,7 +36,7 @@ Record the **position exactly as written on an official page** (`position_title`
 | `early_researcher` | Non-faculty researcher, PhD ≤ `young_years` ago. | Postdoctoral researcher/fellow, Research Fellow, Research Scientist / Research Engineer (university, institute, or industry lab), junior group leader, Marie Curie / Humboldt fellow. |
 | `phd_student` | Enrolled PhD student. | PhD candidate, doctoral researcher. Listed in a separate "if needed" section, never in the main ranking. Needs ≥ 2 relevant first-author papers to be listed at all. |
 | `mid` | PhD 10–20 years ago, or (PhD year unknown) mid-rank title. | Associate Professor (US), Senior Lecturer, Reader, Senior Research Scientist, Principal Scientist (≤ 20 yrs). |
-| `senior` | PhD > 20 years ago, or a senior title (a full Professor with a PhD ≤ 20 years ago is `mid`; never `early_faculty`). | Full Professor, Chair / Distinguished / Endowed Professor, Professor Emeritus, department head, institute director. |
+| `senior` | PhD > 20 years ago, or a senior title (a full Professor with a PhD ≤ 20 years ago is `mid`; never `early_faculty`, unless the editor sets `young_full_professor: "early"`, below). | Full Professor, Chair / Distinguished / Endowed Professor, Professor Emeritus, department head, institute director. |
 | `unknown` | Cannot be determined from sources. | |
 
 Notes:
@@ -42,6 +44,7 @@ Notes:
 - Industry: use the same PhD-year rule. Without a PhD year, use the title: Research Scientist = early_researcher, Senior/Staff/Principal = mid, Distinguished / VP = senior.
 - People move. The newest dated source wins. An old author block showing "PhD student" tells you nothing about today.
 - OpenAlex's earliest affiliation year (`first_year_proxy`) is only a pre-screening hint for whom to research first. It is never the basis of a stage.
+- **Young full Professors** (an editor setting). In some systems, e.g. many Chinese universities, people become full Professor within a few years of the PhD. By default such a person is `mid` (25 points), so several of the best-fit candidates can sink below the early-career group. With `settings.young_full_professor: "early"` (Step 1 copies a standing default from `editor_profile.json`), `build_outputs.py` counts a full Professor whose PhD is ≤ `young_years` ago as young faculty. The report notes this on each person it affects. Agents still record `mid`; the setting is applied when the report is built, so it can be switched without new research.
 
 ## Reference link levels
 
@@ -71,7 +74,7 @@ Rate after reading the titles and abstracts of their 2–3 most relevant works. 
 
 ## Named journals
 
-The editor may ask for reviewers "who published in" certain journals, e.g. the target journal or its peers. Unless the editor already said, ask for each journal whether it is **required** or **strongly preferred**.
+Step 1 asks once which journals the reviewers should have published in, and offers the target journal that `extract_manuscript.py` read from the cover page. Skip the question if the request or the editor profile (`journal_preference`) answers it. For journals named in free text without a mode, ask for each whether it is **required** or **strongly preferred**. The report header and the Method sheet state the criterion used, including "none applied (the editor was not asked)".
 
 | Mode | Effect | Search |
 |---|---|---|
@@ -81,6 +84,27 @@ The editor may ask for reviewers "who published in" certain journals, e.g. the t
 "All journals in the reference list" is a common choice: `journal_authors.py refs` collects them (journals only, not proceedings), and any one qualifies. With 20–30 journals, the requirement mainly screens out people who publish only at conferences or not at all lately. The report then lists, for each person, only the journals they published in.
 
 The counts come from OpenAlex, using the journal of record (`primary_location`). People without an OpenAlex id are looked up via ORCID; otherwise `journal_record` is filled by hand from their publication list. A missing record shows as "not checked", never as zero. Ten points equals about one reference-link level. Inside the early-career group it reorders people; it never lifts a mid-career person above an early-career one, because the stage gap (20–35) is larger.
+
+## Regional balance
+
+Many editors want reviewers from more than one research community. It reduces the risk of a single-community view and of undisclosed regional or network ties with the authors. Some journals also want reviewers from their home region, or from outside the authors' country. The reference list and the citation network mirror the authors' own community: in one test run all 5 first-wave picks came from the authors' country. So the question is asked in Step 1, before the long-list. Under-represented regions have to be searched on purpose (Step 3, `--country`). Balance cannot be added at the end.
+
+**Country.** The country of the candidate's *current institution*, as its official page shows it (the page cited for the position). It is never inferred from a name, ethnicity or language. `common.country_code()` normalizes the recorded text ("Hong Kong SAR, China" = HK, "Republic of Korea" = KR). Hong Kong, Macao and Taiwan count as their own codes. Regions: East Asia (EAS: CN HK MO TW KR JP MN), Southeast Asia (SEA), South Asia (SAS), Middle East (MDE), Europe (EUR, including UK, CH, NO), North America (NAM: US CA), Latin America (LAM, including MX), Oceania (OCE), Africa (AFR); AME = the Americas.
+
+`settings.region_balance`:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `mode` | `none`, `wave` (first wave only) or `list` (first wave, and the top-`target` list) | `none` |
+| `max_per_country` | at most this many from one country in the first wave | 2 |
+| `authors_country_cap` | at most this many from each of the authors' countries (`authors[].country`) in the first wave | = `max_per_country` |
+| `want` | at least one person from each: ISO codes (`KR`), region keys (`EUR`), or names ("Europe", "the Americas") | `[]` |
+
+In `list` mode the top list applies the same caps scaled to its size: × target / first wave, so 2 × 15/5 = 6 per country. People moved out stay in the reserve, ranked by priority, with a note. If too few fit, the top list is shorter and the shortfall is reported. It is never padded with over-cap people.
+
+Precedence: COI rules, the fit floor (50) and the diversity rules are never broken for a region. Expertise coverage may exceed a cap, and the report says so. When a wanted region has no recommended candidate who can join, the report says so with ⚠ ("no one from Korea (KR)…; researched N from there"), the same as an uncovered expertise area. Then research more people there; don't relax a rule.
+
+Long-list quota: with a regional balance, give each wanted country or region at least 3 deep-research candidates, since fit losses run at 10–20%.
 
 ## Priority score and sections
 
@@ -110,6 +134,8 @@ Journals typically need 2–3 reviews, and editors invite in waves. The first wa
 - finally, if an area is still missing, the best-ranked recommended person who covers it replaces the lowest-ranked pick whose areas the others already cover.
 
 If nobody recommended covers an area, the report says so with ⚠: research more people for that area rather than accept the gap. Covering an area takes one person; covering it twice is not a goal.
+
+**Regional balance** (when `region_balance.mode` is `wave` or `list`). The caps are kept while the slots above are filled, and the top-up may then come from the reserve. After the coverage step, each wanted region without anyone in the wave gets its best-ranked recommended person. That person takes a slot when one is free, or replaces a pick from the most-represented country. The swap keeps every area covered, the anchor, the diversity rules and the other regional targets. Coverage may exceed a cap; every exceeded cap, missing region or short wave is reported with ⚠.
 
 ## COI screen
 

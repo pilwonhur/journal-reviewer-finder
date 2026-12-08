@@ -53,6 +53,8 @@ Common names (especially many Chinese, Korean, and Indian names) collide. Before
 
 If you cannot confirm identity, record the person with `notes: "identity not confirmed: ..."` and leave email and phone empty. Wrong-person invitations are worse than missing ones.
 
+**Merged OpenAlex profiles.** For common names (many Chinese and Korean names), OpenAlex sometimes merges several namesakes into one author id, or attaches a cited paper to a fragment profile. `resolve_references.py` marks profiles whose main field differs from the cited work's as `possible_merged`. It also switches to the ORCID's profile when the cited paper's Crossref record gives an ORCID. Signs of a merged profile: works in unrelated fields (medicine next to control theory), several unrelated "current" institutions, a hospital listed for an engineer. Then use the ORCID's profile (`https://api.openalex.org/authors/orcid:<id>`, free), or leave `oa_id` null with a note. The COI and journal checks run on this id, so a merged profile gives false coauthor flags and wrong paper counts.
+
 The newest dated source wins for current position and institution. A 2021 paper's author block shows where the person *was*.
 
 ## 4. Email
@@ -68,6 +70,11 @@ Rules:
 - Never construct an address from a pattern (first.last@univ.edu) or from a colleague's format, even if it "must" be right. No SMTP probing, no test emails.
 - `email_source` must be a URL where the address itself appears, so `verify_contacts.py` can re-check it.
 - If no address is published anywhere, leave `email: null` and say where you looked in `notes`. The editor can often find it in the journal's reviewer database.
+
+**Encrypted email fields.** Some university CMS pages (common on Chinese university faculty sites) don't put the address in the HTML. A script asks the site's own endpoint (`/system/resource/tsites/tsitesencrypt.jsp` or similar) to decrypt it for display. Base64 `mailto:` links or `atob(...)` calls are a lighter form. Policy:
+- Base64 and similar encodings in the page itself may be decoded locally, like Cloudflare-encoded addresses.
+- For a server-side decoder, you may send the one request the page itself makes for that person, with the page's own parameters, as a browser would on opening it. No login, no CAPTCHA, no loops over other people's records, at most once per person. If your tools or permission system refuse the request, do not work around it: leave `email: null` and write "email encrypted on <url>; not decoded".
+- Say in `notes` how the address was obtained. `verify_contacts.py` cannot see such addresses and reports `encrypted`. The main thread records the decode in `verification_manual` (`status: "decoded"`), and the report then says "decoded with the site's own decoder".
 
 ## 5. Phone
 
@@ -110,6 +117,7 @@ After the reference authors, look for people active in the same niche now:
 - `network_expand.py`: authors of recent works citing ≥ 2 key references. First authors here are often today's postdocs and new faculty.
 - Recent issues of the target journal and of the main venues of the field (last ~3 years), searched with the broad `search_terms`.
 - Journals the editor named: `scripts/journal_authors.py find` lists authors of recent papers there that cite a key reference or match the field terms (OpenAlex, about 11 credits per journal).
+- Regional balance: `network_expand.py --country KR --min-cocite 1` (and `--query` with generic field terms) lists people at institutions in a wanted country or region who work in the niche. `journal_authors.py find --country` does the same inside the named journals. Also look at the main venues and societies of that region in the field: regional journals, national conferences, workshop organizers. Country codes and generic field terms are safe in queries.
 - Organizers and speakers of recent workshops or special sessions on the topic, and guest editors of related special issues.
 - Early-career recognitions in the field (e.g., IEEE RAS Early Academic Career Award, NSF CAREER awardees, "rising stars" lists) filtered by topic.
 - Students and postdocs who have since graduated from the cited senior authors' labs (alumni lists on lab pages). Check COI, since they may be the authors' academic siblings.

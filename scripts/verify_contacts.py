@@ -4,10 +4,22 @@
 usage: python3 -I verify_contacts.py <work_dir> [--only C03,C07]
 
 reads/writes <work>/candidates.json   adds `verification` = {email, phone, position, homepage} per candidate
-Each value: exact | fuzzy | brace_list | not_found | blocked | dead | error | no_source | none
+Each value: exact | fuzzy | brace_list | manual | decoded | encrypted | not_found | blocked | dead | error |
+            no_source | none
   exact/fuzzy/brace_list = the value is on the cited page (fuzzy: obfuscated or partly matching; look once)
+  manual    = the script could not confirm it, but a hand check is recorded in `verification_manual` (below)
+  decoded   = the page shows the address only through its own decoder (e.g. an encrypted-email CMS field), and the
+              decoded value is recorded in `verification_manual`
+  encrypted = the page encrypts its email fields (e.g. tsites "tsitesencrypt"), so the script cannot see the address;
+              record the decode in `verification_manual` or leave it as "not re-checked"
   not_found = page fetched but the value is not on it -> fix the record or find a page that shows it
   blocked   = 401/403/429 or bot wall; cannot tell -> keep, but say "not independently confirmed"
+Pages Python cannot fetch (SSL quirks on some university hosts, resets) are fetched again with curl.
+
+Hand checks: when you confirm a value yourself (curl, a browser, the site's own email decoder), record it so re-runs keep
+it:  "verification_manual": {"email": {"status": "manual" | "decoded", "value": "<the email as recorded>",
+                                       "url": "<page>", "how": "curl shows it in the raw HTML", "checked_at": "..."}}
+It counts only while `value` equals the current record value, and only when the automatic check did not confirm it.
 Only the cited public URLs are fetched. Nothing from the manuscript is sent.
 """
 
@@ -75,9 +87,11 @@ def fetch(url):
             res = ("ok", r.read(), (r.headers.get("content-type") or "").lower())
     except urllib.error.HTTPError as e:
         res = (f"http_{e.code}", b"", "")
-    except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError) as e:
-        res = _curl(url) if "SSL" in str(e) or "CERTIFICATE" in str(e).upper() else ("dead" if "Name or service" in str(e)
-                                                                                     or "nodename" in str(e) else "error", b"", "")
+    except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError) as e:
+        if "Name or service" in str(e) or "nodename" in str(e):
+            res = ("dead", b"", "")
+        else:                   # SSL quirks, resets, timeouts: curl often succeeds where Python's TLS stack fails
+            res = _curl(url)
     except Exception:  # noqa: BLE001
         res = ("error", b"", "")
     _cache[url] = res
@@ -109,12 +123,22 @@ def page_text(url):
     extra = " ".join(_cf(m) for m in re.findall(r'data-cfemail="([0-9a-fA-F]+)"', raw))
     extra += " " + " ".join(urllib.parse.unquote(m) for m in re.findall(r"mailto:([^\"'?>\s]+)", raw))
     extra += " " + " ".join(urllib.parse.unquote(m) for m in re.findall(r"tel:([^\"'>]+)", raw))
-    for m in re.findall(r'data-md5="([A-Za-z0-9+/=]{12,})"', raw):
+    # base64 in data-* attributes, atob('...') calls and base64 mailto links (e.g. some university profile pages)
+    for m in re.findall(r'data-[\w-]+="([A-Za-z0-9+/=]{12,})"|atob\([\'"]([A-Za-z0-9+/=]{8,})[\'"]\)|'
+                        r'mailto:([A-Za-z0-9+/]{12,}={0,2})(?=["\'])', raw):
+        m = next(x for x in m if x)
         try:
-            extra += " " + base64.b64decode(m + "=" * (-len(m) % 4)).decode("utf-8", "ignore")
+            dec = base64.b64decode(m + "=" * (-len(m) % 4)).decode("utf-8", "ignore")
         except Exception:  # noqa: BLE001
-            pass
+            continue
+        if "@" in dec:
+            extra += " " + dec
+    if re.search(r"tsitesencrypt|_tsites_encrypt_field", raw, re.I):
+        extra += " " + ENCRYPTED_MARK
     return "ok", html.unescape(re.sub(r"<[^>]+>", " ", raw)) + " " + extra + " " + html.unescape(raw)
+
+
+ENCRYPTED_MARK = "[[page-encrypts-email-fields]]"
 
 
 def companion_urls(url):
@@ -180,14 +204,25 @@ def phone_on(text, phone):
     return "fuzzy" if digits[-7:] in page else None
 
 
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+
 def position_on(text, quote):
+    """Exact if the quoted title is on the page. An English gloss the researcher added in brackets
+    ('教授 (Professor), 博士生导师') is ignored, and each comma-separated part may appear separately (fuzzy)."""
     squash = lambda s: " ".join(re.sub(r"[^\w]+", " ", html.unescape(s or "").lower()).split())  # noqa: E731
     page, q = squash(text), squash(quote)
     if not q:
         return None
     if q in page:
         return "exact"
-    words = [w for w in q.split() if len(w) > 2]
+    bare = re.sub(r"\s*[(（][^)）]*[)）]", " ", quote or "")
+    if squash(bare) and squash(bare) in page:
+        return "exact"
+    parts = [squash(x) for x in re.split(r"[,，;；、/|]", bare) if squash(x)]
+    if len(parts) > 1 and all(x in page for x in parts):
+        return "fuzzy"
+    words = [w for w in squash(bare).split() if len(w) > 2 or CJK.search(w)]
     return "fuzzy" if words and sum(1 for w in words if w in page) / len(words) >= 0.7 else None
 
 
@@ -205,8 +240,10 @@ def check(c):
     elif not src:
         v["email"] = "no_source"
     else:
-        st, hit = text_with_companions(src, lambda t: email_on(t, email))
-        v["email"] = verdict(st, hit)
+        enc = []
+        st, hit = text_with_companions(src, lambda t: email_on(t, email) or (enc.append(1) if ENCRYPTED_MARK in t
+                                                                              else None))
+        v["email"] = "encrypted" if (st == "ok" and not hit and enc) else verdict(st, hit)
     phone, psrc = c.get("phone"), c.get("phone_source")
     if not phone:
         v["phone"] = "none"
@@ -226,7 +263,18 @@ def check(c):
     hp = c.get("homepage")
     if hp:
         v["homepage"] = verdict(fetch(hp)[0], "ok")
+    manual = c.get("verification_manual") or {}
+    for field in ("email", "phone", "position"):
+        m = manual.get(field) or {}
+        current = c.get("position_title" if field == "position" else field)
+        if (v.get(field) not in OK and m.get("status") in ("manual", "decoded") and m.get("value")
+                and str(m["value"]).strip().lower() == str(current or "").strip().lower()):
+            v[field + "_auto"] = v[field]
+            v[field] = m["status"]
     return v
+
+
+OK = {"exact", "fuzzy", "brace_list"}
 
 
 def main():
@@ -239,12 +287,19 @@ def main():
     if cands is None:
         sys.exit("no candidates.json")
     only = {x.strip() for x in args.only.split(",") if x.strip()}
-    problems = []
+    problems, encrypted = [], []
     for c in cands:
         if only and c.get("id") not in only:
             continue
         c["verification"] = check(c)
         bad = {k: v for k, v in c["verification"].items() if v in ("not_found", "no_source", "dead", "error")}
+        stale = [f for f, m in (c.get("verification_manual") or {}).items() if isinstance(m, dict) and m.get("value")
+                 and str(m["value"]).strip().lower() != str(c.get("position_title" if f == "position" else f) or "")
+                 .strip().lower()]
+        if c["verification"].get("email") == "encrypted":
+            encrypted.append(f"{c.get('id')} {c.get('full_name')}")
+        if stale:
+            bad["verification_manual"] = "value differs from the record for " + ", ".join(stale) + " (ignored)"
         if bad:
             problems.append((c.get("id"), c.get("full_name"), bad))
     save_json(work / "candidates.json", cands)
@@ -256,11 +311,16 @@ def main():
     for k, d in tally.items():
         print(f"{k:9s} " + ", ".join(f"{v} {n}" for v, n in sorted(d.items())))
     if problems:
-        print("\nfix these (value not on cited page, missing source, or dead link):")
+        print("\nfix these (value not on cited page, missing source, or dead link). Fix the value or source, or record a "
+              "hand check in verification_manual; 'encrypted' pages need a recorded decode (playbook section 4):")
         for cid, name, bad in problems:
             print(f"  {cid} {name}: {bad}")
     else:
-        print("\nno problems: every recorded value was found on its cited page or the page blocked automated access.")
+        print("\nno problems: every recorded value was found on its cited page, has a recorded hand check, or the page "
+              "blocked automated access or encrypts its email fields.")
+    if encrypted:
+        print("email fields encrypted on the cited page (shown as 'not re-checked'; record a decode in "
+              "verification_manual if you confirmed it): " + "; ".join(encrypted))
 
 
 if __name__ == "__main__":

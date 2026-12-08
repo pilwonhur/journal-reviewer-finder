@@ -6,10 +6,16 @@ usage: python3 -I extract_manuscript.py <manuscript.pdf|.txt> <work_dir>
 writes:
   <work>/manuscript.txt        full text
   <work>/front_matter.txt      first ~2 pages (title, authors, affiliations, abstract, keywords) for the agent to read
+  <work>/manuscript_meta.json  target journal, manuscript id and article type read from the submission-system cover
+                               page (Editorial Manager, ScholarOne) or the running header; null when not found
   <work>/references.json       [{n, raw, doi, arxiv, year, title_guess, authors_guess, unpublished}]
   <work>/references_raw.txt    the reference section as extracted, for checking the split
 prints a short report. If the split looks wrong (count far from the last reference number, or 0 entries),
 read references_raw.txt yourself and write references.json by hand in the same format.
+
+Two-column submission PDFs can scatter the reference list: some entries print before the REFERENCES heading, mixed with
+the Declarations, Funding and author-biography text, and out of order. When the usual split finds far fewer entries than
+the reference numbers suggest, the script collects every line-start [n] after the conclusion and sorts them by number.
 """
 
 import re
@@ -31,6 +37,64 @@ YEAR_RE = re.compile(r"\b(19[5-9]\d|20[0-4]\d)[a-z]?\b")
 BIO_RE = re.compile(r"\breceived (?:the|his|her|their) (?:B\.?\s?S|B\.?\s?Sc|B\.?\s?E|M\.?\s?S|M\.?\s?Sc|Ph\.?\s?D|"
                     r"B\.?\s?Eng|M\.?\s?Eng|Dipl|Diploma|Bachelor|Master|doctoral)", re.I)
 TAIL_RE = re.compile(r"^\s*(APPENDIX|Appendix|Supplementary|SUPPLEMENTARY|Author Biograph|AUTHOR BIOGRAPH)", re.M)
+CONCL_RE = re.compile(r"(?m)^\s*(?:\d+\.?\s*|[IVX]+\.\s*)?(?:CONCLUSIONS?|Conclusions?|CONCLUDING REMARKS|"
+                      r"Concluding [Rr]emarks|SUMMARY AND CONCLUSIONS?|Summary and [Cc]onclusions?)\s*$")
+MARK_RE = re.compile(r"(?m)^[ \t\f]*\[(\d{1,3})\][ \t]*")
+# Words a PDF line break glued together after dropping the hyphen ('fault-\ntolerant' -> 'faulttolerant'). Crossref
+# matching and the title check compare words, so split them again. Only exact prefix+suffix words are touched.
+JOIN_RE = re.compile(r"\b(event|fault|output|state|input|data|fixed|finite|predefined|prescribed|pure|time|self|multi|"
+                     r"closed|open|model|high|low|full|dual|sampled|learning|observer|neural|network|real|strict|non)"
+                     r"(triggered|tolerant|feedback|time|driven|varying|delay|order|loop|free|agent|based|channel|"
+                     r"dependent|invariant|constrained|saturated)\b", re.I)
+
+
+def repair_joins(s: str) -> str:
+    return JOIN_RE.sub(lambda m: f"{m.group(1)}-{m.group(2)}", s)
+
+
+# ---------------------------------------------------------------- target journal from the cover page or header
+
+def detect_meta(text: str) -> dict:
+    """Journal, manuscript id and article type from the submission-system cover page or the running header.
+    Local only. The journal is a suggestion to offer the editor, not a fact: say where it came from."""
+    first = text.split("\f")[0][:8000]
+    lines = [ln.strip() for ln in first.splitlines() if ln.strip()]
+    meta = {"journal_guess": None, "journal_source": None, "manuscript_id_guess": None, "article_type": None,
+            "cited_in_journal": None, "has_suggested_reviewers": bool(re.search(r"Suggested Reviewers", text[:30000])),
+            "has_opposed_reviewers": bool(re.search(r"Opposed Reviewers", text[:30000]))}
+
+    def after(label):
+        for i, ln in enumerate(lines):
+            m = re.match(rf"{label}\s*:?\s*(.*)$", ln, re.I)
+            if m:
+                rest = m.group(1).strip()
+                return rest or (lines[i + 1] if i + 1 < len(lines) else None)
+        return None
+
+    if re.search(r"Manuscript Draft", first) and lines:          # Editorial Manager: journal name is the first line
+        meta.update(journal_guess=lines[0], journal_source="Editorial Manager cover page")
+        mid = after(r"(?:--Manuscript Draft--?)?\s*Manuscript Number")
+        if mid and re.fullmatch(r"[A-Z][A-Za-z]*(?:-[A-Za-z0-9]+){2,}", mid.split()[0]):
+            meta["manuscript_id_guess"] = mid.split()[0]
+        meta["article_type"] = after("Article Type")
+    else:
+        j = after("Journal")                                      # ScholarOne: 'Journal: IEEE Transactions on ...'
+        if j and 6 < len(j) < 150 and not re.search(r"\d{4}|vol\.", j, re.I):
+            meta.update(journal_guess=j, journal_source="ScholarOne cover page")
+            mid = after(r"Manuscript ID")
+            if mid and re.fullmatch(r"[A-Za-z][\w.-]*-\d[\w.-]*", mid.split()[0]):
+                meta["manuscript_id_guess"] = mid.split()[0]
+            meta["article_type"] = after(r"Manuscript Type")
+    if not meta["journal_guess"]:                                 # running header: 'IEEE TRANSACTIONS ON X, VOL. ..'
+        m = re.search(r"(?m)^\s*(IEEE (?:TRANSACTIONS ON|JOURNAL OF|ROBOTICS AND AUTOMATION LETTERS|ACCESS)[A-Z ,&:-]*?)"
+                      r"\s*(?:,\s*VOL\b|\.\s*PREPRINT|\s{2,}|$)", first)
+        if m:
+            meta.update(journal_guess=m.group(1).strip(" ,").title().replace(" On ", " on ").replace(" Of ", " of ")
+                        .replace(" And ", " and ").replace("Ieee", "IEEE"), journal_source="running header")
+    m = re.search(r"Number of cited references published in\s+([^:\n]{2,40}?)\s*:\s*(\d+)", text[:40000])
+    if m:
+        meta["cited_in_journal"] = {"journal": m.group(1).strip(), "n": int(m.group(2))}
+    return meta
 
 
 def pdf_text(pdf: Path) -> str:
@@ -85,6 +149,37 @@ def split_bracketed(body: str):
         stop = pos_list[i + 1][1] if i + 1 < len(pos_list) else len(body)
         entries.append((n, body[end:stop]))
     return entries
+
+
+def split_scattered(text: str):
+    """Every line-start [n] after the conclusion, wherever it is printed, sorted by number. An entry ends at the next
+    marker, or at a blank line once it has a year and ends like a reference; the Declarations, Funding and biography
+    blocks between entries are separated from them by blank lines in pdftotext output."""
+    heads = list(CONCL_RE.finditer(text))
+    start = heads[-1].end() if heads else len(text) // 2
+    body = text[start:]
+    marks = list(MARK_RE.finditer(body))
+    found = {}
+    for i, m in enumerate(marks):
+        n = int(m.group(1))
+        stop = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        chunk, out = body[m.end():stop], []
+        for para in re.split(r"\n[ \t\f]*\n", chunk):
+            out.append(para)
+            so_far = " ".join(out)
+            if YEAR_RE.search(so_far) and re.search(r"[.)\d]\s*$", so_far.strip()):
+                break
+            if len(out) >= 2:                   # one blank-line gap at most (a page break inside an entry)
+                break
+        entry = "\n".join(out).strip()
+        if entry and (n not in found or (not YEAR_RE.search(found[n]) and YEAR_RE.search(entry))):
+            found[n] = entry
+    if not found:
+        return []
+    top = max(found)
+    if len(found) < 5 or len(found) < 0.8 * top:   # not a reference list: too few, or numbers far from contiguous
+        return []
+    return sorted(found.items())
 
 
 def split_numbered(body: str):
@@ -176,6 +271,7 @@ def parse_entry(n, raw):
         raw = raw[:cut + 1] if cut > 60 else raw[:m.start()]
     doi = DOI_RE.search(join_doi(raw))
     arx = ARXIV_RE.search(raw)
+    raw = repair_joins(raw)                                  # after the DOI is taken, so a DOI is never altered
     years = [y for y in YEAR_RE.findall(raw) if int(y[:4]) <= THIS_YEAR + 1]   # drop page numbers like 2030
     title, authors = guess_title_authors(raw)
     return {
@@ -198,17 +294,34 @@ def main():
     text = src.read_text(encoding="utf-8", errors="replace") if src.suffix.lower() in (".txt", ".md") else pdf_text(src)
     (work / "manuscript.txt").write_text(text, encoding="utf-8")
     (work / "front_matter.txt").write_text(front_matter(text), encoding="utf-8")
+    meta = detect_meta(text)
+    save_json(work / "manuscript_meta.json", meta)
+    if meta["journal_guess"]:
+        print(f"target journal ({meta['journal_source']}): {meta['journal_guess']}"
+              + (f"; manuscript id {meta['manuscript_id_guess']}" if meta["manuscript_id_guess"] else "")
+              + (f"; {meta['article_type']}" if meta["article_type"] else "")
+              + (f"; cited references in {meta['cited_in_journal']['journal']}: {meta['cited_in_journal']['n']}"
+                 if meta["cited_in_journal"] else ""))
+    else:
+        print("target journal: not found on a cover page or running header (ask the editor if it matters)")
 
     body = find_ref_section(text)
-    if body is None:
+    scattered = split_scattered(text)
+    if body is None and not scattered:
         save_json(work / "references.json", [])
         print(f"text: {len(text)} chars. No reference heading found: read manuscript.txt and write references.json by hand.")
         return
-    (work / "references_raw.txt").write_text(body, encoding="utf-8")
+    body = body or ""
     candidates = [("bracketed", split_bracketed(body)), ("numbered", split_numbered(body)), ("author-year", split_author_year(body))]
     style, entries = max(candidates, key=lambda c: len(c[1]) if c[0] != "author-year" else len(c[1]) * 0.6)
+    if len(scattered) > 1.2 * len(entries):
+        style, entries = "bracketed, scattered over the last pages (two-column layout)", scattered
+        body = "\n\n".join(f"[{n}] {raw}" for n, raw in scattered)
+    (work / "references_raw.txt").write_text(body, encoding="utf-8")
     refs = [parse_entry(n, raw) for n, raw in entries if clean(raw)]
     save_json(work / "references.json", refs)
+    nums = [r["n"] for r in refs]
+    missing = sorted(set(range(1, max(nums) + 1)) - set(nums)) if nums else []
 
     n_doi = sum(1 for r in refs if r["doi"])
     n_unpub = sum(1 for r in refs if r["unpublished"])
@@ -220,6 +333,9 @@ def main():
         print(f"reference years: {min(years)}-{max(years)}, median {sorted(years)[len(years) // 2]}")
     for r in refs[:3] + refs[-2:]:
         print(f"  [{r['n']}] {r['raw'][:150]}")
+    if missing:
+        print(f"WARNING: reference numbers missing from the split: {missing[:20]}. Read references_raw.txt "
+              "(and manuscript.txt) and add them to references.json by hand.")
     if len(refs) < 5:
         print("WARNING: very few entries parsed. Read references_raw.txt and write references.json by hand.")
 

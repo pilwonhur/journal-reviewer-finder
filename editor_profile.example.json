@@ -4,5 +4,9 @@
   "affiliation": "Your University (full English name)",
   "affiliation_aliases": ["Abbreviation", "Name in your local language"],
   "lab": "Your Lab (optional)",
+  "journal_preference": {"default": "ask", "journals": ["target"], "mode": "preferred"},
+  "region_balance": {"default": "ask", "mode": "wave", "max_per_country": 2, "authors_country_cap": 2, "want": []},
+  "young_full_professor": "mid",
+  "defaults_note": "default: ask (ask in Step 1 every time), apply (use these values without asking) or none (no criterion, no question). journals: \"target\", \"refs\" or journal names; mode: required or preferred. region_balance.mode: wave or list; want: ISO codes (KR), region keys (EUR, NAM, AME) or names. young_full_professor: mid or early.",
   "note": "Copy this file to editor_profile.json and fill it in, or let the skill ask on the first run. editor_profile.json is git-ignored."
 }

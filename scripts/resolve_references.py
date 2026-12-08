@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Resolve the manuscript's references to published works and aggregate their authors.
 
-usage: python3 -I resolve_references.py <work_dir> [--title-search N] [--max-profiles N]
+usage: python3 -I resolve_references.py <work_dir> [--title-search N] [--max-profiles N] [--no-orcid-check]
 
 reads   <work>/references.json            (from extract_manuscript.py)
         <work>/manuscript_profile.json    (optional; authors + editor are marked, never recommended)
@@ -11,19 +11,31 @@ writes  <work>/references_resolved.json   per reference: status, doi, OpenAlex i
 What goes out: published reference strings to Crossref (free), DOIs / OpenAlex IDs to OpenAlex (free or 1 credit),
 and at most N title searches (10 OpenAlex credits each, default 15). References marked unpublished/submitted/under
 review are never sent. The manuscript's own title/abstract/text are never sent.
+
+Merged or split OpenAlex profiles (common for frequent names): when the cited paper's Crossref record gives an author's
+ORCID and OpenAlex attached that author to a different profile, the ORCID's profile is used (`oa_id_on_work` keeps the
+other id). A profile whose main field differs from the cited works' field is marked `possible_merged`: do not use its
+id for the COI or journal checks until the person's real profile is confirmed. Crossref and ORCID lookups are free.
 """
 
 import argparse
 import sys
+import urllib.parse
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (THIS_YEAR, Http, RateLimited, load_json, name_key, names_match, norm_doi, norm_text,  # noqa: E402
                     oa_short, save_json, title_in_text)
 
-WORK_SELECT = "id,doi,display_name,publication_year,authorships,primary_location,cited_by_count"
+WORK_SELECT = "id,doi,display_name,publication_year,authorships,primary_location,cited_by_count,primary_topic"
 AUTHOR_SELECT = ("id,display_name,orcid,works_count,cited_by_count,summary_stats,last_known_institutions,"
-                 "affiliations,counts_by_year")
+                 "affiliations,counts_by_year,topics")
+
+
+def topic_of(w):
+    t = (w or {}).get("primary_topic") or {}
+    return (t.get("field") or {}).get("display_name"), (t.get("domain") or {}).get("display_name")
 
 
 def venue_of(w):
@@ -116,7 +128,7 @@ def resolve(work: Path, title_search: int, http: Http):
         if w:
             e.update(status="openalex", oa_id=oa_short(w["id"]), title=w.get("display_name") or e["title"],
                      year=w.get("publication_year") or e["year"], venue=venue_of(w), authors=oa_authors(w),
-                     cited_by=w.get("cited_by_count"))
+                     cited_by=w.get("cited_by_count"), field=topic_of(w)[0], domain=topic_of(w)[1])
 
     # 3) Limited OpenAlex title searches for what is still unresolved (conference papers without DOI, etc.)
     used = 0
@@ -135,9 +147,40 @@ def resolve(work: Path, title_search: int, http: Http):
             if title_in_text(w.get("display_name") or "", e["raw"], 0.8):
                 e.update(status="openalex", oa_id=oa_short(w["id"]), doi=norm_doi(w.get("doi")) or e["doi"],
                          title=w.get("display_name"), year=w.get("publication_year") or e["year"],
-                         venue=venue_of(w), authors=oa_authors(w), cited_by=w.get("cited_by_count"))
+                         venue=venue_of(w), authors=oa_authors(w), cited_by=w.get("cited_by_count"),
+                         field=topic_of(w)[0], domain=topic_of(w)[1])
                 break
     return refs, resolved, crossref_hits, used
+
+
+def orcid_check(resolved, http):
+    """Use the ORCID on the cited paper's Crossref record to pick the right OpenAlex profile for its authors. Returns
+    the number of authorships moved to the ORCID's profile."""
+    fixed = 0
+    for e in resolved.values():
+        if e["status"] != "openalex" or not e.get("doi") or e["doi"].startswith("10.48550/"):
+            continue
+        if all(a.get("orcid") for a in e["authors"] if a.get("oa_id")):
+            continue
+        data = http.crossref("works/" + urllib.parse.quote(e["doi"], safe="/"))
+        cr = [(" ".join(x for x in [a.get("given"), a.get("family")] if x), (a.get("ORCID") or "").rsplit("/", 1)[-1])
+              for a in ((data or {}).get("message") or {}).get("author") or []]
+        for a in e["authors"]:
+            if not a.get("oa_id") or not a.get("name"):
+                continue
+            hits = {o for n, o in cr if o and names_match(n, a["name"])}
+            if len(hits) != 1:
+                continue
+            orcid = hits.pop()
+            if a.get("orcid") == orcid:
+                continue
+            prof = http.openalex(f"authors/orcid:{orcid}", select="id,display_name")     # singleton: free
+            if prof and names_match(prof.get("display_name") or "", a["name"]):
+                if oa_short(prof["id"]) != a["oa_id"]:
+                    a["oa_id_on_work"], a["oa_id"] = a["oa_id"], oa_short(prof["id"])
+                    fixed += 1
+                a["orcid"] = orcid
+    return fixed
 
 
 def aggregate(resolved, profile):
@@ -152,7 +195,10 @@ def aggregate(resolved, profile):
             if not a.get("name"):
                 continue
             ref = {"n": e["n"], "year": e["year"], "position": a["position"], "title": e["title"],
-                   "venue": e.get("venue"), "institutions": a.get("institutions") or []}
+                   "venue": e.get("venue"), "institutions": a.get("institutions") or [], "field": e.get("field"),
+                   "domain": e.get("domain")}
+            if a.get("oa_id_on_work"):
+                ref["oa_id_on_work"] = a["oa_id_on_work"]
             if a.get("oa_id"):
                 p = people.setdefault(a["oa_id"], {"name": a["name"], "oa_id": a["oa_id"], "orcid": a.get("orcid"),
                                                    "refs": [], "name_variants": set()})
@@ -214,10 +260,28 @@ def add_profiles(people, http: Http, max_profiles: int):
         lki = a.get("last_known_institutions") or []
         aff_years = [y for af in a.get("affiliations") or [] for y in af.get("years") or []]
         cby = {c["year"]: c.get("works_count", 0) for c in a.get("counts_by_year") or []}
+        # merged namesakes: the profile's main field differs from the field of the works this person is cited for
+        by_dom, by_field = Counter(), Counter()
+        for t in (a.get("topics") or [])[:10]:
+            by_dom[(t.get("domain") or {}).get("display_name")] += t.get("count") or 0
+            by_field[(t.get("field") or {}).get("display_name")] += t.get("count") or 0
+        total = sum(by_dom.values())
+        cited_dom = {r["domain"] for r in p["refs"] if r.get("domain")}
+        cited_field = sorted({r["field"] for r in p["refs"] if r.get("field")})
+        merged = None
+        if total >= 10 and cited_dom and sum(by_dom[d] for d in cited_dom) / total < 0.25:
+            top, n = by_field.most_common(1)[0]
+            merged = (f"profile's main field is {top} ({round(100 * n / total)}% of its topics) but the cited work is in "
+                      f"{', '.join(cited_field) or 'another field'}: possibly merged namesakes")
+        # several "last known" institutions: prefer a university over a hospital or company that a stray merged work
+        # may have added, and keep them all so the researcher can check
+        lki = sorted(lki, key=lambda i: i.get("type") != "education")
         p["profile"] = {
+            "possible_merged": merged,
             "display_name": a.get("display_name"),
             "orcid": (a.get("orcid") or "").replace("https://orcid.org/", "") or None,
             "current_institution": lki[0].get("display_name") if lki else None,
+            "last_known_institutions": [i.get("display_name") for i in lki[:4]],
             "country": lki[0].get("country_code") if lki else None,
             "works_count": a.get("works_count"),
             "h_index": (a.get("summary_stats") or {}).get("h_index"),
@@ -234,12 +298,14 @@ def main():
     ap.add_argument("work_dir")
     ap.add_argument("--title-search", type=int, default=15, help="max OpenAlex title searches (10 credits each)")
     ap.add_argument("--max-profiles", type=int, default=150, help="max OpenAlex author profiles to fetch (free)")
+    ap.add_argument("--no-orcid-check", action="store_true", help="skip the Crossref ORCID check of author profiles")
     args = ap.parse_args()
     work = Path(args.work_dir)
     profile = load_json(work / "manuscript_profile.json", {}) or {}
     http = Http(work)
     try:
         refs, resolved, cr_hits, used = resolve(work, args.title_search, http)
+        n_orcid = 0 if args.no_orcid_check else orcid_check(resolved, http)
         people = aggregate(resolved, profile)
         n_prof = add_profiles(people, http, args.max_profiles)
     except RateLimited as ex:
@@ -263,7 +329,11 @@ def main():
     print(f"references: {len(refs)} -> " + ", ".join(f"{k} {v}" for k, v in sorted(st.items())) +
           f" (crossref matches {cr_hits}, OpenAlex title searches {used})")
     print(f"unique reference authors: {len(people)} ({sum(1 for p in people if p['oa_id'])} with OpenAlex id); "
-          f"profiles fetched {n_prof}")
+          f"profiles fetched {n_prof}; author ids corrected from the cited paper's ORCID: {n_orcid}")
+    merged = [p for p in people if (p.get("profile") or {}).get("possible_merged") and not p["is_manuscript_author"]]
+    if merged:
+        print(f"possibly merged OpenAlex profiles (marked * below; confirm the person's own profile before using its id "
+              f"for the COI or journal checks): {len(merged)}")
     selfc = [p for p in people if p["is_manuscript_author"]]
     if selfc:
         print("self-citations (manuscript authors, excluded): " +
@@ -279,7 +349,8 @@ def main():
             continue
         prof = p.get("profile") or {}
         fy = ",".join(str(y)[2:] for y in p["first_author_years"][-4:])
-        print(f"{p['name'][:28]:28} {p['n_refs']:>4} {p['n_first'] + p['n_last']:>4} {p['latest_ref_year'] or '':>6} "
+        star = "*" if prof.get("possible_merged") else ""
+        print(f"{(star + p['name'])[:28]:28} {p['n_refs']:>4} {p['n_first'] + p['n_last']:>4} {p['latest_ref_year'] or '':>6} "
               f"{fy:14} {prof.get('first_year_proxy') or '':>5} {prof.get('works_count') or '':>5}  "
               f"{(prof.get('current_institution') or ', '.join(p['institutions_in_refs'][:1]) or '')[:45]}")
         shown += 1
