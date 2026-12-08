@@ -1,0 +1,8 @@
+{
+  "name": "Your Name",
+  "aliases": ["Y. Name"],
+  "affiliation": "Your University (full English name)",
+  "affiliation_aliases": ["Abbreviation", "Name in your local language"],
+  "lab": "Your Lab (optional)",
+  "note": "Copy this file to editor_profile.json and fill it in, or let the skill ask on the first run. editor_profile.json is git-ignored."
+}
